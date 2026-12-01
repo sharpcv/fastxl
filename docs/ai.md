@@ -37,6 +37,21 @@ plus `columns` (names derived from the selected header row),
 JSON for every input format. All three probe commands accept `-` with
 `--from csv|jsonl|xlsx`; stdin is spooled to a temporary file.
 
+`preview --metadata basic` stops after the rows it needs for display and header
+auto-detection instead of scanning to `sheetData`'s end. The payload then has
+`"metadata_complete": false` and `"stop_reason": "basic_metadata"`, so an empty
+merge/filter/chart list must not be read as proof that the workbook has none.
+The default is `--metadata full`.
+
+`schema` and `probe` accept `--range A1:F200` and `--columns 1,3-5`. These bounds
+are applied while scanning, not after building the payload. A bounded profile
+reports `data_complete` (the requested data range was fully examined) and
+`metadata_complete` (the sheet tail after `sheetData` was also examined), plus
+`stop_reason` when a limit stopped the scan. `--max-rows` sets both completion
+flags to false; `--max-cells` is an execution budget and sets
+`stop_reason="max_cells"`; a requested range keeps `data_complete` true and
+marks only `metadata_complete` false.
+
 The response contract is described by
 [docs/probe.schema.json](probe.schema.json) (JSON Schema 2020-12). All
 machine-facing payloads start with `"version": 1, "ok": true`. When a command run
@@ -166,9 +181,9 @@ column.
 default with ASCII folding, and matches formula text when the cached text does
 not match. Hits carry `sheet`, `ref`, `row`, `col`, `type`, `field`
 (`text`/`formula`), `text`, and an optional `context` window of up to 25 cells.
-`--regex` switches to ECMAScript patterns; `--context 0` enables the low-cost
-keyword channel, which skips rendering numeric/date cells unless the query parses
-as a number.
+`--regex` switches to ECMAScript patterns. Matching uses the complete cell or
+formula value; `--max-cell-bytes` only truncates returned text/context. `--context 0`
+does not change the hit set (numeric/date/time cells are searched too).
 
 Excel's shared formulas (`<f t="shared" si=...>`) are resolved: every follower
 cell carries the master formula rewritten for its own relative references, so

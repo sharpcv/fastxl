@@ -97,6 +97,11 @@ def parity(fastxl, cli):
         ),
         ("probe", lambda: fastxl.probe(basic), ["probe", basic]),
         (
+            "probe max cells",
+            lambda: fastxl.probe(basic, max_cells=3),
+            ["probe", basic, "--max-cells", "3"],
+        ),
+        (
             "probe auto",
             lambda: fastxl.probe(basic, header_row="auto", regions=True),
             ["probe", basic, "--header-row", "auto", "--regions"],
@@ -110,6 +115,16 @@ def parity(fastxl, cli):
             "preview range",
             lambda: fastxl.preview(basic, range="A1:B5", max_cell_bytes=4),
             ["preview", basic, "--range", "A1:B5", "--max-cell-bytes", "4"],
+        ),
+        (
+            "preview basic metadata",
+            lambda: fastxl.preview(basic, rows=2, metadata="basic"),
+            ["preview", basic, "--rows", "2", "--metadata", "basic"],
+        ),
+        (
+            "schema integer sheet",
+            lambda: fastxl.schema(basic, sheet=1),
+            ["schema", basic, "--sheet", "1"],
         ),
         (
             "search",

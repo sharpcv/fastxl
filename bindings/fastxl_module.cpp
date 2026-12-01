@@ -253,6 +253,9 @@ Json profile_json(const SheetProfile& profile) {
   root["error_cells"] = profile.error_cells;
   root["has_formulas"] = profile.has_formulas;
   root["parallel"] = profile.parallel;
+  root["data_complete"] = profile.data_complete;
+  root["metadata_complete"] = profile.metadata_complete;
+  if (!profile.stop_reason.empty()) root["stop_reason"] = profile.stop_reason;
   Json columns = Json::array();
   for (const Column& column : profile.columns) {
     Json entry;
@@ -414,6 +417,9 @@ Json schema_section_json(const std::string& name, uint32_t index, std::string_vi
   section["error_cells"] = profile.error_cells;
   section["has_formulas"] = profile.has_formulas;
   section["parallel"] = profile.parallel;
+  section["data_complete"] = profile.data_complete;
+  section["metadata_complete"] = profile.metadata_complete;
+  if (!profile.stop_reason.empty()) section["stop_reason"] = profile.stop_reason;
   if (!profile.used_range.empty()) section["used_range"] = profile.used_range;
   if (!profile.auto_filter.empty()) section["auto_filter"] = profile.auto_filter;
   if (profile.pane_top_row > 0) section["pane_top_row"] = profile.pane_top_row;
@@ -525,21 +531,36 @@ struct ProbeArgs {
   bool fill_gaps = false;
   char delimiter = '\0';
   size_t max_rows = 0;
+  size_t max_cells = 0;
   size_t sample = 5;
   size_t top = 5;
   size_t distinct_cap = 10000;
   unsigned jobs = 0;
   bool regions = false;
+  std::string range;
+  std::string columns;
 };
 
 ProfileOptions profile_options(const ProbeArgs& args) {
   ProfileOptions options;
   options.header_row = args.header_row;
   options.max_rows = args.max_rows;
+  options.max_cells = args.max_cells;
   options.distinct_cap = args.distinct_cap;
   options.samples = args.sample;
   options.top_values = args.top;
   options.jobs = args.jobs;
+  try {
+    const fastxl_cli::SheetRange bounds = fastxl_cli::profile_range(args.range);
+    options.first_row = bounds.first_row;
+    options.last_row = bounds.last_row;
+    options.first_col = bounds.first_col;
+    options.last_col = bounds.last_col;
+    if (!args.columns.empty())
+      options.wanted_columns = fastxl_cli::preview_wanted_columns(bounds, args.columns);
+  } catch (const std::exception& error) {
+    throw Exception(ErrorCode::InvalidValue, error.what());
+  }
   return options;
 }
 
@@ -554,11 +575,14 @@ std::string profile_key(const char* kind, const std::string& file_key, Format fo
   append_key_field(key, uint64_t{args.header_row});
   append_key_field(key, static_cast<uint64_t>(args.header_auto ? 1 : 0));
   append_key_field(key, uint64_t{args.max_rows});
+  append_key_field(key, uint64_t{args.max_cells});
   append_key_field(key, uint64_t{args.sample});
   append_key_field(key, uint64_t{args.top});
   append_key_field(key, uint64_t{args.distinct_cap});
   append_key_field(key, uint64_t{args.jobs});
   append_key_field(key, static_cast<uint64_t>(args.regions ? 1 : 0));
+  append_key_field(key, args.range);
+  append_key_field(key, args.columns);
   append_key_field(key, static_cast<uint64_t>(args.infer ? 1 : 0));
   append_key_field(key, static_cast<uint64_t>(args.fill_gaps ? 1 : 0));
   append_key_field(key, uint64_t{static_cast<unsigned char>(args.delimiter)});
@@ -721,8 +745,9 @@ py::dict info(const std::string& file, const std::string& format_name, size_t ma
 
 ProbeArgs make_probe_args(const std::string& file, py::object sheet, py::object header_row,
                           const std::string& format, bool infer, std::string delimiter,
-                          bool fill_gaps, size_t max_rows, size_t sample, size_t top,
-                          size_t distinct_cap, unsigned jobs, bool regions) {
+                          bool fill_gaps, size_t max_rows, size_t max_cells, size_t sample,
+                          size_t top, size_t distinct_cap, unsigned jobs, bool regions,
+                          std::string range = {}, std::string columns = {}) {
   ProbeArgs args;
   args.file = file;
   args.sheet = sheet_selector(sheet);
@@ -731,11 +756,14 @@ ProbeArgs make_probe_args(const std::string& file, py::object sheet, py::object 
   args.delimiter = delimiter_value(delimiter);
   args.fill_gaps = fill_gaps;
   args.max_rows = max_rows;
+  args.max_cells = max_cells;
   args.sample = sample;
   args.top = top;
   args.distinct_cap = distinct_cap;
   args.jobs = jobs;
   args.regions = regions;
+  args.range = std::move(range);
+  args.columns = std::move(columns);
   args.header_row = header_value(header_row, args.header_auto);
   return args;
 }
@@ -764,11 +792,12 @@ Json probe_json(const ProbeArgs& args, const WorkBook* cached = nullptr,
 
 py::dict probe(const std::string& file, py::object sheet, py::object header_row,
                const std::string& format, bool infer, std::string delimiter,
-               bool fill_gaps, size_t max_rows, size_t sample, size_t top,
-               size_t distinct_cap, unsigned jobs, bool regions, size_t max_bytes) {
+               bool fill_gaps, size_t max_rows, size_t max_cells, size_t sample, size_t top,
+               size_t distinct_cap, unsigned jobs, bool regions, size_t max_bytes,
+               const std::string& range, const std::string& columns) {
   ProbeArgs args = make_probe_args(file, sheet, header_row, format, infer, std::move(delimiter),
-                                   fill_gaps, max_rows, sample, top, distinct_cap, jobs,
-                                   regions);
+                                   fill_gaps, max_rows, max_cells, sample, top, distinct_cap, jobs,
+                                   regions, range, columns);
   Json root;
   {
     // Profiling only touches C++ state; release the GIL so other Python threads
@@ -889,11 +918,12 @@ Json schema_json(const ProbeArgs& args, const WorkBook* cached = nullptr,
 
 py::dict schema(const std::string& file, py::object sheet, py::object header_row,
                 const std::string& format, bool infer, std::string delimiter,
-                bool fill_gaps, size_t max_rows, size_t sample, size_t top,
-                size_t distinct_cap, unsigned jobs, bool regions, size_t max_bytes) {
+                bool fill_gaps, size_t max_rows, size_t max_cells, size_t sample, size_t top,
+                size_t distinct_cap, unsigned jobs, bool regions, size_t max_bytes,
+                const std::string& range, const std::string& columns) {
   ProbeArgs args = make_probe_args(file, sheet, header_row, format, infer, std::move(delimiter),
-                                   fill_gaps, max_rows, sample, top, distinct_cap, jobs,
-                                   regions);
+                                   fill_gaps, max_rows, max_cells, sample, top, distinct_cap, jobs,
+                                   regions, range, columns);
   Json root;
   {
     py::gil_scoped_release release;
@@ -1371,7 +1401,7 @@ HeaderSelection resolve_header_selection(py::object header_row) {
 Json preview_sheet_json(const WorkBook& workbook, const std::string& file,
                         const std::string& sheet, bool header_auto, uint32_t header_row_number,
                         size_t rows, const std::string& range, const std::string& columns,
-                        size_t max_cell_bytes) {
+                        size_t max_cell_bytes, bool full_metadata) {
   fastxl_cli::SheetRange sheet_range;
   std::vector<uint8_t> wanted;
   try {
@@ -1383,12 +1413,21 @@ Json preview_sheet_json(const WorkBook& workbook, const std::string& file,
   }
   const size_t index = resolve_sheet_index(workbook, sheet);
   return fastxl_cli::build_xlsx_preview(workbook, index, file, sheet_range, wanted,
-                                       max_cell_bytes, header_auto, header_row_number);
+                                       max_cell_bytes, header_auto, header_row_number,
+                                       full_metadata);
+}
+
+bool metadata_mode(const std::string& value) {
+  if (value.empty() || value == "full") return true;
+  if (value == "basic") return false;
+  throw Exception(ErrorCode::InvalidValue,
+                  "metadata must be \"full\" or \"basic\": " + value);
 }
 
 py::dict preview_sheet(const std::string& file, py::object sheet, py::object header_row,
                        const std::string& format, size_t rows, const std::string& range,
-                       const std::string& columns, size_t max_cell_bytes, size_t max_bytes) {
+                       const std::string& columns, size_t max_cell_bytes, size_t max_bytes,
+                       const std::string& metadata) {
   const Format resolved = resolve_format(file, format);
   if (resolved != Format::Xlsx)
     throw Exception(ErrorCode::UnsupportedFormat,
@@ -1400,7 +1439,7 @@ py::dict preview_sheet(const std::string& file, py::object sheet, py::object hea
     py::gil_scoped_release release;
     WorkBook workbook = WorkBook::open(utf8_path(file));
     root = preview_sheet_json(workbook, file, sheet_name, header.auto_row, header.row, rows,
-                              range, columns, max_cell_bytes);
+                              range, columns, max_cell_bytes, metadata_mode(metadata));
   }
   return json_result(root, max_bytes);
 }
@@ -1570,11 +1609,12 @@ public:
 
   py::dict schema(const std::string& file, py::object sheet, py::object header_row,
                   const std::string& format, bool infer, std::string delimiter,
-                  bool fill_gaps, size_t max_rows, size_t sample, size_t top,
-                  size_t distinct_cap, unsigned jobs, bool regions, size_t max_bytes) {
+                  bool fill_gaps, size_t max_rows, size_t max_cells, size_t sample, size_t top,
+                  size_t distinct_cap, unsigned jobs, bool regions, size_t max_bytes,
+                  const std::string& range, const std::string& columns) {
     ProbeArgs args = make_probe_args(file, sheet, header_row, format, infer,
-                                     std::move(delimiter), fill_gaps, max_rows, sample, top,
-                                     distinct_cap, jobs, regions);
+                                     std::move(delimiter), fill_gaps, max_rows, max_cells, sample, top,
+                                     distinct_cap, jobs, regions, range, columns);
     std::shared_ptr<WorkBook> workbook = cached_if_xlsx(file, format);
     Json root;
     {
@@ -1588,11 +1628,12 @@ public:
 
   py::dict probe(const std::string& file, py::object sheet, py::object header_row,
                  const std::string& format, bool infer, std::string delimiter,
-                 bool fill_gaps, size_t max_rows, size_t sample, size_t top,
-                 size_t distinct_cap, unsigned jobs, bool regions, size_t max_bytes) {
+                 bool fill_gaps, size_t max_rows, size_t max_cells, size_t sample, size_t top,
+                 size_t distinct_cap, unsigned jobs, bool regions, size_t max_bytes,
+                 const std::string& range, const std::string& columns) {
     ProbeArgs args = make_probe_args(file, sheet, header_row, format, infer,
-                                     std::move(delimiter), fill_gaps, max_rows, sample, top,
-                                     distinct_cap, jobs, regions);
+                                     std::move(delimiter), fill_gaps, max_rows, max_cells, sample, top,
+                                     distinct_cap, jobs, regions, range, columns);
     std::shared_ptr<WorkBook> workbook = cached_if_xlsx(file, format);
     Json root;
     {
@@ -1631,7 +1672,8 @@ public:
 
   py::dict preview_sheet(const std::string& file, py::object sheet, py::object header_row,
                          const std::string& format, size_t rows, const std::string& range,
-                         const std::string& columns, size_t max_cell_bytes, size_t max_bytes) {
+                         const std::string& columns, size_t max_cell_bytes, size_t max_bytes,
+                         const std::string& metadata) {
     const Format resolved = resolve_format(file, format);
     if (resolved != Format::Xlsx)
       throw Exception(ErrorCode::UnsupportedFormat,
@@ -1643,7 +1685,7 @@ public:
     {
       py::gil_scoped_release release;
       root = preview_sheet_json(*workbook, file, sheet_name, header.auto_row, header.row, rows,
-                                range, columns, max_cell_bytes);
+                                range, columns, max_cell_bytes, metadata_mode(metadata));
     }
     return json_result(root, max_bytes);
   }
@@ -2057,16 +2099,16 @@ PYBIND11_MODULE(_fastxl, m) {
   m.def("schema", &schema, py::arg("file"), py::arg("sheet") = py::none(),
         py::arg("header_row") = py::int_(1), py::arg("format") = "",
         py::arg("infer") = true, py::arg("delimiter") = "", py::arg("fill_gaps") = false,
-        py::arg("max_rows") = 0, py::arg("sample") = 5, py::arg("top") = 5,
+        py::arg("max_rows") = 0, py::arg("max_cells") = 0, py::arg("sample") = 5, py::arg("top") = 5,
         py::arg("distinct_cap") = 10000, py::arg("jobs") = 0, py::arg("regions") = false,
-        py::arg("max_bytes") = 0,
+        py::arg("max_bytes") = 0, py::arg("range") = "", py::arg("columns") = "",
         "Compact column schema for code generation.");
   m.def("probe", &probe, py::arg("file"), py::arg("sheet") = py::none(),
         py::arg("header_row") = py::int_(1), py::arg("format") = "",
         py::arg("infer") = true, py::arg("delimiter") = "", py::arg("fill_gaps") = false,
-        py::arg("max_rows") = 0, py::arg("sample") = 5, py::arg("top") = 5,
+        py::arg("max_rows") = 0, py::arg("max_cells") = 0, py::arg("sample") = 5, py::arg("top") = 5,
         py::arg("distinct_cap") = 10000, py::arg("jobs") = 0, py::arg("regions") = false,
-        py::arg("max_bytes") = 0,
+        py::arg("max_bytes") = 0, py::arg("range") = "", py::arg("columns") = "",
         "Full per-column profile with type histogram and stats.");
   m.def("read_rows", &read_rows, py::arg("file"), py::arg("sheet") = py::none(),
         py::arg("header_row") = py::int_(1), py::arg("format") = "",
@@ -2094,7 +2136,7 @@ PYBIND11_MODULE(_fastxl, m) {
   m.def("preview_sheet", &preview_sheet, py::arg("file"), py::arg("sheet") = py::none(),
         py::arg("header_row") = py::int_(1), py::arg("format") = "", py::arg("rows") = 20,
         py::arg("range") = "", py::arg("columns") = "", py::arg("max_cell_bytes") = 256,
-        py::arg("max_bytes") = 0,
+        py::arg("max_bytes") = 0, py::arg("metadata") = "full",
         "The CLI preview contract for one xlsx sheet: used range, header row, "
         "merged cells, comments, tables, pivots, charts.");
   m.def("preview", &preview, py::arg("file"), py::arg("sheet") = py::none(),
@@ -2172,15 +2214,15 @@ PYBIND11_MODULE(_fastxl, m) {
       .def("schema", &Session::schema, py::arg("file"), py::arg("sheet") = py::none(),
            py::arg("header_row") = py::int_(1), py::arg("format") = "",
            py::arg("infer") = true, py::arg("delimiter") = "", py::arg("fill_gaps") = false,
-           py::arg("max_rows") = 0, py::arg("sample") = 5, py::arg("top") = 5,
+           py::arg("max_rows") = 0, py::arg("max_cells") = 0, py::arg("sample") = 5, py::arg("top") = 5,
            py::arg("distinct_cap") = 10000, py::arg("jobs") = 0, py::arg("regions") = false,
-           py::arg("max_bytes") = 0)
+           py::arg("max_bytes") = 0, py::arg("range") = "", py::arg("columns") = "")
       .def("probe", &Session::probe, py::arg("file"), py::arg("sheet") = py::none(),
            py::arg("header_row") = py::int_(1), py::arg("format") = "",
            py::arg("infer") = true, py::arg("delimiter") = "", py::arg("fill_gaps") = false,
-           py::arg("max_rows") = 0, py::arg("sample") = 5, py::arg("top") = 5,
+           py::arg("max_rows") = 0, py::arg("max_cells") = 0, py::arg("sample") = 5, py::arg("top") = 5,
            py::arg("distinct_cap") = 10000, py::arg("jobs") = 0, py::arg("regions") = false,
-           py::arg("max_bytes") = 0)
+           py::arg("max_bytes") = 0, py::arg("range") = "", py::arg("columns") = "")
       .def("search", &Session::search, py::arg("file"), py::arg("query"),
            py::arg("regex") = false, py::arg("ignore_case") = true, py::arg("context") = 1,
            py::arg("max_hits") = 100, py::arg("max_cell_bytes") = 256,
@@ -2200,7 +2242,8 @@ PYBIND11_MODULE(_fastxl, m) {
       .def("preview_sheet", &Session::preview_sheet, py::arg("file"),
            py::arg("sheet") = py::none(), py::arg("header_row") = py::int_(1),
            py::arg("format") = "", py::arg("rows") = 20, py::arg("range") = "",
-           py::arg("columns") = "", py::arg("max_cell_bytes") = 256, py::arg("max_bytes") = 0)
+           py::arg("columns") = "", py::arg("max_cell_bytes") = 256,
+           py::arg("max_bytes") = 0, py::arg("metadata") = "full")
       .def("preview", &Session::preview, py::arg("file"), py::arg("sheet") = py::none(),
            py::arg("header_row") = py::int_(1), py::arg("format") = "",
            py::arg("rows") = 20, py::arg("offset") = 0, py::arg("as_dicts") = true,

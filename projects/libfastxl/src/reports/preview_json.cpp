@@ -112,8 +112,15 @@ PreviewCell make_preview_cell(const CellView& cell, size_t max_bytes, std::strin
 class PreviewSink : public SaxHandler {
 public:
   PreviewSink(const SheetRange& range, const std::vector<uint8_t>& wanted, size_t max_bytes,
-              const SheetStyle* styles)
-      : range_(range), wanted_(wanted), max_bytes_(max_bytes), styles_(styles) {}
+              const SheetStyle* styles, bool header_auto, uint32_t header_row,
+              bool full_metadata)
+      : range_(range),
+        wanted_(wanted),
+        max_bytes_(max_bytes),
+        styles_(styles),
+        capture_auto_headers_(header_auto),
+        header_capture_row_(header_row),
+        full_metadata_(full_metadata) {}
 
   void on_dimension(std::string_view ref) override { dimension_.assign(ref); }
   void on_column(const ColumnView& column) override {
@@ -165,8 +172,21 @@ public:
     summary_ = RowSummary{};
     summary_.number = row;
     has_summary_ = summary;
+    capture_header_ =
+        (header_capture_row_ != 0 && row == header_capture_row_) ||
+        (capture_auto_headers_ && row <= kSummaryRows);
     active_ = true;
-    // The scan continues past the requested range so metadata after sheetData
+    if (!full_metadata_) {
+      // Header auto-detection reads up to kSummaryRows; an explicit header
+      // needs only its own row. Stop immediately after the last row we need.
+      uint32_t limit = range_.last_row;
+      if (capture_auto_headers_)
+        limit = std::max(limit, static_cast<uint32_t>(kSummaryRows));
+      else if (header_capture_row_ != 0)
+        limit = std::max(limit, header_capture_row_);
+      if (row > limit) return false;
+    }
+    // Full mode continues past the requested range so metadata after sheetData
     // (merges, filters, final row attributes) is still observable.
     return true;
   }
@@ -179,22 +199,26 @@ public:
         cell.text.empty() && !cell.has_formula)
       return true;
     if (has_summary_) summarize(cell, summary_);
-    if (!current_.display) return true;
-    if (cell.col < range_.first_col || cell.col > range_.last_col ||
-        !wanted_column(wanted_, cell.col))
-      return true;
-    current_.cells.push_back(make_preview_cell(cell, max_bytes_, text_scratch_, styles_));
+    const bool in_columns = cell.col >= range_.first_col && cell.col <= range_.last_col &&
+                            wanted_column(wanted_, cell.col);
+    if (capture_header_ && in_columns)
+      current_.cells.push_back(make_preview_cell(cell, max_bytes_, text_scratch_, styles_));
+    if (!current_.display || !in_columns) return true;
+    if (!capture_header_)
+      current_.cells.push_back(make_preview_cell(cell, max_bytes_, text_scratch_, styles_));
     return true;
   }
 
   void on_row_end() override {
     if (!active_) return;
     if (has_summary_) summaries_.push_back(summary_);
+    if (capture_header_ && !current_.cells.empty()) header_rows_.push_back(current_);
     if (current_.display || has_summary_) rows_.push_back(std::move(current_));
     active_ = false;
   }
 
   const std::vector<PreviewRow>& rows() const { return rows_; }
+  const std::vector<PreviewRow>& header_rows() const { return header_rows_; }
   const std::vector<RowSummary>& summaries() const { return summaries_; }
   std::string used_range() const {
     if (!dimension_.empty()) return dimension_;
@@ -219,6 +243,7 @@ private:
   size_t max_bytes_;
   const SheetStyle* styles_;
   std::vector<PreviewRow> rows_;
+  std::vector<PreviewRow> header_rows_;
   std::vector<RowSummary> summaries_;
   PreviewRow current_;
   RowSummary summary_;
@@ -235,6 +260,10 @@ private:
   uint32_t pane_top_row_ = 0;
   uint32_t max_col_ = 0;
   uint32_t max_row_ = 0;
+  bool capture_auto_headers_ = false;
+  uint32_t header_capture_row_ = 0;
+  bool full_metadata_ = true;
+  bool capture_header_ = false;
   bool has_summary_ = false;
   bool active_ = false;
   bool more_rows_ = false;
@@ -252,12 +281,13 @@ Json candidates_json(const HeaderChoice& choice) {
   return candidates;
 }
 
-Json columns_json(uint32_t max_col, uint32_t header_row, const std::vector<PreviewRow>& rows,
+Json columns_json(uint32_t max_col, uint32_t header_row,
+                  const std::vector<PreviewRow>& header_rows,
                   const std::vector<uint8_t>& wanted, uint32_t first_col, uint32_t last_col,
                   std::span<const std::string_view> reader_columns) {
   std::vector<std::string> header_names(max_col + 1);
   if (header_row > 0) {
-    for (const PreviewRow& row : rows) {
+    for (const PreviewRow& row : header_rows) {
       if (row.number != header_row) continue;
       for (const PreviewCell& cell : row.cells)
         if (cell.col < header_names.size()) header_names[cell.col] = cell.text;
@@ -345,6 +375,14 @@ SheetRange preview_range(const std::string& range, uint32_t rows) {
   return out;
 }
 
+SheetRange profile_range(const std::string& range) {
+  if (!range.empty()) return preview_range(range, 0);
+  SheetRange out;
+  out.last_row = 0;
+  out.last_col = 0;
+  return out;
+}
+
 std::vector<uint8_t> preview_wanted_columns(const SheetRange& range, const std::string& columns) {
   std::vector<uint8_t> wanted(kPreviewMaxCol + 1, 1);
   for (uint32_t col = 1; col <= kPreviewMaxCol; ++col) {
@@ -376,12 +414,13 @@ struct PreviewMetadata {
 Json preview_root(const std::string& input, Format format, const std::string& sheet_name,
                   uint32_t sheet_index, std::string_view state, const SheetRange& range,
                   const HeaderChoice& choice, uint32_t header_row,
-                  const std::vector<PreviewRow>& rows, uint32_t max_col,
+                  const std::vector<PreviewRow>& rows,
+                  const std::vector<PreviewRow>& header_rows, uint32_t max_col,
                   const std::vector<uint8_t>& wanted,
                   std::span<const std::string_view> reader_columns, std::string_view dimension,
                   std::string_view auto_filter, uint32_t pane_top_row,
                   const std::vector<uint32_t>& hidden_columns, bool more_rows, bool header_auto,
-                  const PreviewMetadata& metadata) {
+                  bool metadata_complete, const PreviewMetadata& metadata) {
   Json root;
   root["version"] = 1;
   root["ok"] = true;
@@ -405,10 +444,12 @@ Json preview_root(const std::string& input, Format format, const std::string& sh
   root["header_auto"] = header_auto;
   root["header_row"] = header_row;
   root["header_candidates"] = candidates_json(choice);
-  root["columns"] = columns_json(max_col, header_row, rows, wanted, range.first_col,
+  root["columns"] = columns_json(max_col, header_row, header_rows, wanted, range.first_col,
                                  range.last_col, reader_columns);
   root["rows"] = rows_json(rows);
   root["truncated"] = more_rows;
+  root["metadata_complete"] = metadata_complete;
+  if (!metadata_complete) root["stop_reason"] = "basic_metadata";
 
   root["defined_names"] = defined_names_json(metadata.defined_names);
   if (metadata.sheet != nullptr) {
@@ -438,8 +479,9 @@ nlohmann::ordered_json build_xlsx_preview(const WorkBook& workbook, size_t sheet
                                           const std::string& input, const SheetRange& range,
                                           const std::vector<uint8_t>& wanted,
                                           size_t max_cell_bytes, bool header_auto,
-                                          uint32_t header_row) {
-  PreviewSink sink(range, wanted, max_cell_bytes, &workbook.style());
+                                          uint32_t header_row, bool full_metadata) {
+  PreviewSink sink(range, wanted, max_cell_bytes, &workbook.style(), header_auto,
+                   header_row, full_metadata);
   workbook.read_sheet(sheet_index, sink);
 
   const HeaderChoice choice =
@@ -457,9 +499,11 @@ nlohmann::ordered_json build_xlsx_preview(const WorkBook& workbook, size_t sheet
   metadata.uncached_formulas = sink.uncached_formulas();
   return preview_root(input, Format::Xlsx, std::string(sheet.name()),
                       static_cast<uint32_t>(sheet_index), sheet_state_name(sheet.state()),
-                      range, choice, resolved_header, sink.rows(), sink.max_col(), wanted, {},
+                      range, choice, resolved_header, sink.rows(), sink.header_rows(),
+                      sink.max_col(), wanted, {},
                       sink.used_range(), sink.auto_filter(), sink.pane_top_row(),
-                      sink.hidden_columns(), sink.more_rows(), header_auto, metadata);
+                      sink.hidden_columns(), sink.more_rows(), header_auto, full_metadata,
+                      metadata);
 }
 
 nlohmann::ordered_json build_table_preview(const std::string& input, Format format,
@@ -504,8 +548,8 @@ nlohmann::ordered_json build_table_preview(const std::string& input, Format form
   std::vector<std::string_view> column_views;
   for (const auto& column : reader_columns) column_views.emplace_back(column);
   return preview_root(input, format, sheet_name, 0, {}, range, choice, resolved_header, rows,
-                      max_col, wanted, column_views, {}, {}, 0, {}, more_rows, header_auto,
-                      PreviewMetadata{});
+                      rows, max_col, wanted, column_views, {}, {}, 0, {}, more_rows,
+                      header_auto, true, PreviewMetadata{});
 }
 
 } // namespace fastxl_cli

@@ -116,6 +116,7 @@ NATIVE_OPTIONS = {
         "columns",
         "max_cell_bytes",
         "max_bytes",
+        "metadata",
     },
     "schema": {
         "sheet",
@@ -125,7 +126,10 @@ NATIVE_OPTIONS = {
         "distinct_cap",
         "jobs",
         "max_rows",
+        "max_cells",
         "regions",
+        "range",
+        "columns",
         "max_bytes",
     },
     "probe": {
@@ -136,7 +140,10 @@ NATIVE_OPTIONS = {
         "distinct_cap",
         "jobs",
         "max_rows",
+        "max_cells",
         "regions",
+        "range",
+        "columns",
         "max_bytes",
     },
     "search": {
@@ -162,6 +169,10 @@ class NativeError(Exception):
 
 def error_payload(command, arguments, error):
     """The structured error contract, as the CLI would emit it."""
+    # Native methods use implementation names (preview_sheet); the public tool
+    # contract always uses the CLI command (preview).
+    if command == "preview_sheet":
+        command = "preview"
     payload = {
         "version": 1,
         "ok": False,
@@ -184,10 +195,13 @@ def native_call(name, arguments):
     method = NATIVE_METHODS.get(name)
     if method is None:
         return None
-    if name == "fastxl_preview" and not str(arguments.get("file", "")).lower().endswith(
-        (".xlsx", ".xlsm")
+    if (
+        name == "fastxl_preview"
+        and getattr(NATIVE, "__backend__", "native") != "ctypes"
+        and not str(arguments.get("file", "")).lower().endswith((".xlsx", ".xlsm"))
     ):
-        # The native sheet preview is xlsx-only; csv/jsonl previews use the CLI.
+        # The pybind11 sheet preview is xlsx-only. The ctypes alias delegates
+        # to the C ABI preview builder, which also handles CSV/JSONL.
         return None
     options = NATIVE_OPTIONS[name[len("fastxl_"):]]
     kwargs = {}
@@ -227,13 +241,16 @@ def common_args(arguments, command):
     if arguments.get("max_rows") is not None:
         args += ["--max-rows", str(arguments["max_rows"])]
     if command in ("probe", "schema"):
-        for option in ("sample", "top", "distinct_cap", "jobs"):
+        for option in ("max_cells", "sample", "top", "distinct_cap", "jobs"):
             if arguments.get(option) is not None:
                 args += ["--" + option.replace("_", "-"), str(arguments[option])]
         if arguments.get("regions"):
             args.append("--regions")
+        for option in ("range", "columns"):
+            if arguments.get(option) is not None:
+                args += ["--" + option, str(arguments[option])]
     if command == "preview":
-        for option in ("rows", "range", "columns", "max_cell_bytes"):
+        for option in ("rows", "range", "columns", "max_cell_bytes", "metadata"):
             if arguments.get(option) is not None:
                 args += ["--" + option.replace("_", "-"), str(arguments[option])]
     if command == "search":
@@ -286,6 +303,13 @@ TOOL_SCHEMAS = {
                 "columns": {"type": "string", "description": "1-based projection, e.g. 1,3-5"},
                 "max_cell_bytes": {"type": "integer", "minimum": 1, "maximum": 1048576},
                 "max_bytes": {"type": "integer", "minimum": 0},
+                "metadata": {
+                    "type": "string",
+                    "enum": ["full", "basic"],
+                    "default": "full",
+                    "description": "basic stops after the requested rows (fast); "
+                    "metadata_complete=false marks skipped metadata",
+                },
             },
             "required": ["file"],
             "additionalProperties": False,
@@ -302,6 +326,7 @@ TOOL_SCHEMAS = {
                     "oneOf": [{"type": "integer", "minimum": 0}, {"const": "auto"}],
                 },
                 "max_rows": {"type": "integer", "minimum": 0},
+                "max_cells": {"type": "integer", "minimum": 0},
                 "sample": {"type": "integer", "minimum": 0},
                 "top": {"type": "integer", "minimum": 0, "maximum": 1000},
                 "distinct_cap": {"type": "integer", "minimum": 0},
@@ -310,6 +335,14 @@ TOOL_SCHEMAS = {
                     "type": "boolean",
                     "default": False,
                     "description": "Split each sheet into data islands and profile them",
+                },
+                "range": {
+                    "type": "string",
+                    "description": "A1 range to profile, e.g. A1:F200; outside rows are not scanned",
+                },
+                "columns": {
+                    "type": "string",
+                    "description": "1-based column projection, e.g. 1,3-5",
                 },
                 "max_bytes": {"type": "integer", "minimum": 0},
             },
@@ -328,6 +361,7 @@ TOOL_SCHEMAS = {
                     "oneOf": [{"type": "integer", "minimum": 0}, {"const": "auto"}],
                 },
                 "max_rows": {"type": "integer", "minimum": 0},
+                "max_cells": {"type": "integer", "minimum": 0},
                 "sample": {"type": "integer", "minimum": 0},
                 "top": {"type": "integer", "minimum": 0, "maximum": 1000},
                 "distinct_cap": {"type": "integer", "minimum": 0},
@@ -336,6 +370,14 @@ TOOL_SCHEMAS = {
                     "type": "boolean",
                     "default": False,
                     "description": "Split each sheet into data islands and profile them",
+                },
+                "range": {
+                    "type": "string",
+                    "description": "A1 range to profile, e.g. A1:F200; outside rows are not scanned",
+                },
+                "columns": {
+                    "type": "string",
+                    "description": "1-based column projection, e.g. 1,3-5",
                 },
                 "max_bytes": {"type": "integer", "minimum": 0},
             },

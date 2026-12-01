@@ -4,6 +4,29 @@ All notable changes to fastxl are documented here. The project follows a
 `fastxl-vMAJOR.MINOR.PATCH` version scheme; the JSON contract keeps `"version": 1`
 and only adds optional fields within a major version.
 
+## Unreleased
+
+### Changed
+
+- `preview --metadata basic` stops after the requested rows instead of scanning
+  the whole worksheet; `metadata_complete=false` marks skipped tail metadata.
+- `schema`/`probe` accept `--range`, `--columns` and `--max-cells`; the bounds
+  are applied while scanning. Profiles now report `data_complete`,
+  `metadata_complete` and `stop_reason`, and a capped distinct map can no longer
+  be labelled `constant`.
+- Parallel profiling uses the same namespace-prefixed, quoted-attribute and
+  whitespace-tolerant row scanner as the serial parser, and no longer terminates
+  the process when an incomplete trailing row is found.
+- Full mapped STORE reads and buffered metadata reads verify the entry CRC.
+- `search` matches the complete cell/formula value before applying
+  `max_cell_bytes`, and no longer skips numeric/date/time cells when
+  `context=0`.
+- `schema` column names are unique after suffixing; previews extract header
+  values even when the header row lies outside the displayed range.
+- The C ABI accepts integer `sheet` selectors; the ctypes package exposes
+  `Session.preview_sheet` so MCP preview works without the native extension, and
+  MCP error payloads use `preview` as the command name.
+
 ## v1.3.2
 
 Everything is named `fastxl`: the CLI binary is `fastxl` (target `fastxl_cli`),

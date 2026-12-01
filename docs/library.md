@@ -698,15 +698,24 @@ const uint32_t money_style = writer.register_style(money);
 |---|---|---|---|
 | `header_row` | `uint32_t` | 1 | 1-based 表头行；0=无表头 |
 | `max_rows` | `size_t` | 0 | 最多扫描的数据行数；0=不限。表头不计入 |
+| `max_cells` | `size_t` | 0 | 最多访问的单元格数（执行预算）；0=不限。触达时 `stop_reason="max_cells"` |
 | `distinct_cap` | `size_t` | 10000 | 每列 distinct/频率映射上限；0 表示不做 distinct |
 | `samples` | `size_t` | 5 | 每列 sample 数；0 关闭 |
 | `top_values` | `size_t` | 5 | 每列高频值数；0 关闭 |
+| `first_row` / `last_row` | `uint32_t` | 1 / 0 | 1-based 数据行边界；`last_row=0` 表示不限 |
+| `first_col` / `last_col` | `uint32_t` | 1 / 0 | 1-based 列边界；`last_col=0` 表示不限 |
+| `wanted_columns` | `vector<uint8_t>` | 空 | 可选列掩码（1-based，mask[col]）；空表示全部 |
 | `jobs` | `unsigned` | 0 | 0=硬件并发（上限 8）；1=串行；>1=按行切片并行（缓冲或流式） |
 
-并行条件：`jobs>1` 且 `max_rows==0`。≤ `in_memory_threshold` 的 part 整体缓冲后按行分片；
-更大的 part 走“解压生产者 + 行分片队列 + 多解析线程”的流式流水线。两条路径的计数、类型、
-distinct、samples 与 flags 与 `jobs=1` 一致（`sum`/`mean` 仅可能有末位差异）。
-`max_rows != 0` 或 `jobs==1` 时串行，`SheetProfile::parallel` 为 false。
+并行条件：`jobs>1` 且 `max_rows==0`，且未设置行列边界或列掩码。≤ `in_memory_threshold`
+的 part 整体缓冲后按行分片；更大的 part 走“解压生产者 + 行分片队列 + 多解析线程”的流式
+流水线。两条路径的计数、类型、distinct、samples 与 flags 与 `jobs=1` 一致（`sum`/`mean`
+仅可能有末位差异）。有界请求串行，`SheetProfile::parallel` 为 false。
+
+`SheetProfile::data_complete=false` 表示数据扫描被 `max_rows` 截断；`metadata_complete=false`
+表示 `sheetData` 之后的合并、筛选、验证规则等未检查（快速预览或有界范围）。`stop_reason`
+为 `max_rows`、`max_cells`、`range` 或 `stopped`。空的元数据列表只有在 `metadata_complete=true` 时
+才能解释为“确实没有”。
 
 ### 8.2 `profile_sheet` / `profile_sheets` / `profile_table`
 

@@ -89,16 +89,20 @@ FASTXL_C_API fastxl_status_t fastxl_info_json(fastxl_session_t* session,
                                               fastxl_buffer_t* out_json,
                                               fastxl_buffer_t* out_err);
 
-/* options: sheet, header_row (number or "auto"), format, rows, range,
- * columns, max_cell_bytes, jobs, max_bytes, infer, delimiter, fill_gaps. */
+/* options: sheet (name or 1-based integer), header_row (number or "auto"),
+ * format, rows, range, columns, max_cell_bytes, metadata ("full" default or
+ * "basic"), jobs, max_bytes, infer, delimiter, fill_gaps. `basic` stops after
+ * the requested rows and reports metadata_complete=false. */
 FASTXL_C_API fastxl_status_t fastxl_preview_json(fastxl_session_t* session,
                                                  const char* file_utf8,
                                                  const char* options_json,
                                                  fastxl_buffer_t* out_json,
                                                  fastxl_buffer_t* out_err);
 
-/* options: sheet, header_row (number or "auto"), format, infer, delimiter,
- * fill_gaps, max_rows, sample, top, distinct_cap, jobs, regions, max_bytes. */
+/* options: sheet (name or 1-based integer), header_row (number or "auto"),
+ * format, infer, delimiter, fill_gaps, max_rows, sample, top, distinct_cap,
+ * max_cells, jobs, regions, range (A1), columns (1-based projection),
+ * max_bytes. max_cells stops the scan and sets stop_reason="max_cells". */
 FASTXL_C_API fastxl_status_t fastxl_schema_json(fastxl_session_t* session,
                                                 const char* file_utf8,
                                                 const char* options_json,
@@ -112,8 +116,8 @@ FASTXL_C_API fastxl_status_t fastxl_probe_json(fastxl_session_t* session,
                                                fastxl_buffer_t* out_json,
                                                fastxl_buffer_t* out_err);
 
-/* options: regex, ignore_case, context, max_hits, max_cell_bytes, sheet,
- * format, max_bytes. */
+/* options: regex, ignore_case, context, max_hits, max_cell_bytes, sheet
+ * (name or 1-based integer), format, max_bytes. */
 FASTXL_C_API fastxl_status_t fastxl_search_json(fastxl_session_t* session,
                                                 const char* file_utf8,
                                                 const char* query_utf8,

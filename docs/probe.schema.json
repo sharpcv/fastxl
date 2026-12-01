@@ -795,6 +795,15 @@
         "parallel": {
           "type": "boolean"
         },
+        "data_complete": {
+          "type": "boolean"
+        },
+        "metadata_complete": {
+          "type": "boolean"
+        },
+        "stop_reason": {
+          "type": "string"
+        },
         "used_range": {
           "type": "string"
         },
@@ -965,6 +974,15 @@
         },
         "parallel": {
           "type": "boolean"
+        },
+        "data_complete": {
+          "type": "boolean"
+        },
+        "metadata_complete": {
+          "type": "boolean"
+        },
+        "stop_reason": {
+          "type": "string"
         },
         "merged_cells": {
           "type": "array",
@@ -1282,6 +1300,12 @@
         },
         "truncated": {
           "type": "boolean"
+        },
+        "metadata_complete": {
+          "type": "boolean"
+        },
+        "stop_reason": {
+          "type": "string"
         },
         "defined_names": {
           "type": "array",

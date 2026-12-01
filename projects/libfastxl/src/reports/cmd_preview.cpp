@@ -97,7 +97,7 @@ Json preview_report(const Args& args) {
     WorkBook workbook = WorkBook::open(path);
     const size_t index = resolve_sheet_index(workbook, args.sheet);
     return build_xlsx_preview(workbook, index, input, range, wanted, args.max_cell_bytes,
-                              args.header_auto, args.header_row);
+                              args.header_auto, args.header_row, args.preview_full_metadata);
   }
 
   if (format != Format::Csv && format != Format::Jsonl)

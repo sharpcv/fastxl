@@ -15,6 +15,7 @@
 #include "fastxl/detail/json_budget.hpp"
 #include "reports.hpp"
 #include "metadata_json.hpp"
+#include "preview_json.hpp"
 #include "table.hpp"
 
 namespace fastxl_cli {
@@ -63,6 +64,9 @@ Json profile_json(const SheetProfile& profile) {
   root["error_cells"] = profile.error_cells;
   root["has_formulas"] = profile.has_formulas;
   root["parallel"] = profile.parallel;
+  root["data_complete"] = profile.data_complete;
+  root["metadata_complete"] = profile.metadata_complete;
+  if (!profile.stop_reason.empty()) root["stop_reason"] = profile.stop_reason;
   Json columns = Json::array();
   for (const Column& column : profile.columns) {
     Json entry;
@@ -291,10 +295,18 @@ ProbeReport build_probe_report(const Args& args) {
   ProfileOptions profile_options;
   profile_options.header_row = args.header_row;
   profile_options.max_rows = args.max_rows;
+  profile_options.max_cells = args.max_cells;
   profile_options.distinct_cap = args.distinct_cap;
   profile_options.samples = args.sample;
   profile_options.top_values = args.top;
   profile_options.jobs = args.jobs;
+  const SheetRange bounds = profile_range(args.range);
+  profile_options.first_row = bounds.first_row;
+  profile_options.last_row = bounds.last_row;
+  profile_options.first_col = bounds.first_col;
+  profile_options.last_col = bounds.last_col;
+  if (!args.columns.empty())
+    profile_options.wanted_columns = preview_wanted_columns(bounds, args.columns);
 
   SheetProfile profile;
   std::vector<DefinedName> defined_names;

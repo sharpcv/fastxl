@@ -15,6 +15,8 @@ namespace fastxl {
 struct ProfileOptions {
   uint32_t header_row = 1;
   size_t max_rows = 0;
+  // Execution budget: stop after visiting this many cells (0 = unlimited).
+  size_t max_cells = 0;
   size_t distinct_cap = 10000;
   size_t samples = 5;
   size_t top_values = 5;
@@ -25,6 +27,9 @@ struct ProfileOptions {
   uint32_t last_row = 0;
   uint32_t first_col = 1;
   uint32_t last_col = 0;
+  // Optional 1-based column mask (empty = every column). A mask lets probes
+  // skip rendering/counting unrequested columns while preserving A1 indices.
+  std::vector<uint8_t> wanted_columns;
 };
 
 struct NumericProfile {
@@ -99,6 +104,12 @@ struct SheetProfile {
   uint64_t error_cells = 0;
   bool has_formulas = false;
   bool parallel = false;
+  // False when max_rows stopped the scan before the sheet end, or when a fast
+  // preview skipped the metadata that follows sheetData. Callers must not treat
+  // an empty metadata list as proof that the workbook has none.
+  bool data_complete = true;
+  bool metadata_complete = true;
+  std::string stop_reason;
   std::string used_range;
   std::string auto_filter;
   uint32_t pane_top_row = 0;

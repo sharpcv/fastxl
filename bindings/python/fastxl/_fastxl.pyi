@@ -371,6 +371,7 @@ def preview_sheet(
     columns: str = "",
     max_cell_bytes: int = 256,
     max_bytes: int = 0,
+    metadata: str = "full",
 ) -> dict[str, Any]: ...
 def info(file: str, format: str = "", max_bytes: int = 0) -> InfoResult: ...
 def schema(
@@ -382,12 +383,15 @@ def schema(
     delimiter: str = "",
     fill_gaps: bool = False,
     max_rows: int = 0,
+    max_cells: int = 0,
     sample: int = 5,
     top: int = 5,
     distinct_cap: int = 10000,
     jobs: int = 0,
     regions: bool = False,
     max_bytes: int = 0,
+    range: str = "",
+    columns: str = "",
 ) -> SchemaResult: ...
 def probe(
     file: str,
@@ -398,12 +402,15 @@ def probe(
     delimiter: str = "",
     fill_gaps: bool = False,
     max_rows: int = 0,
+    max_cells: int = 0,
     sample: int = 5,
     top: int = 5,
     distinct_cap: int = 10000,
     jobs: int = 0,
     regions: bool = False,
     max_bytes: int = 0,
+    range: str = "",
+    columns: str = "",
 ) -> ProbeResult: ...
 def read_rows(
     file: str,
@@ -506,12 +513,15 @@ class Session:
         delimiter: str = "",
         fill_gaps: bool = False,
         max_rows: int = 0,
+        max_cells: int = 0,
         sample: int = 5,
         top: int = 5,
         distinct_cap: int = 10000,
         jobs: int = 0,
         regions: bool = False,
         max_bytes: int = 0,
+        range: str = "",
+        columns: str = "",
     ) -> SchemaResult: ...
     def probe(
         self,
@@ -523,12 +533,15 @@ class Session:
         delimiter: str = "",
         fill_gaps: bool = False,
         max_rows: int = 0,
+        max_cells: int = 0,
         sample: int = 5,
         top: int = 5,
         distinct_cap: int = 10000,
         jobs: int = 0,
         regions: bool = False,
         max_bytes: int = 0,
+        range: str = "",
+        columns: str = "",
     ) -> ProbeResult: ...
     def search(
         self,

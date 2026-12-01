@@ -146,6 +146,20 @@ bytes, long paths and streamed xlsx.
   transition. It cannot detect a title row over an all-text table.
 - No foreign-key/unit detection and no cross-column analysis.
 
+## Fast preview and bounded probes
+
+- `preview --metadata basic` stops after the requested rows and header
+  auto-detection. `metadata_complete=false` means merges, filters, validation
+  rules and other `sheetData`-tail metadata were not examined; an empty list is
+  not evidence that they do not exist. The default remains `full`.
+- `schema`/`probe --range` stop at the requested last row and `--columns`
+  excludes unrequested columns from rendering and statistics. `data_complete`
+  describes the requested data range; `metadata_complete` describes the sheet
+  tail. Bounded requests use the serial scanner, so `parallel=false`.
+- A full mapped STORE read now verifies the entry CRC after parsing; early
+  stopped scans skip that check because they did not consume the whole entry.
+  Buffered `read_all` metadata parts verify their CRC as well.
+
 ## Streaming xlsx
 
 - xlsx through stdio is **spooled to a temporary file**: input is copied before

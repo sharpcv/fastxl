@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <memory>
+#include <mutex>
 #include <utility>
 #include <vector>
 
@@ -254,6 +255,9 @@ public:
   void on_auto_filter(std::string_view ref) override {
     if (callbacks_.auto_filter) callbacks_.auto_filter(ref);
   }
+  void on_filter_column(const FilterColumnView& column) override {
+    if (callbacks_.filter_column) callbacks_.filter_column(column);
+  }
   void on_hyperlink(const HyperlinkView& link) override {
     if (callbacks_.hyperlink) callbacks_.hyperlink(link);
   }
@@ -299,6 +303,11 @@ struct SheetRecord {
   SheetState state = SheetState::Visible;
   SheetKind kind = SheetKind::Worksheet;
   FlatMap<std::string, std::string> relationships;
+  // Metadata parts are loaded on first sheet_metadata() access; large
+  // workbooks should not pay for tables/comments/charts of untouched sheets.
+  std::string metadata_dir;
+  std::vector<Relationship> metadata_rels;
+  bool metadata_loaded = false;
   SheetMetadata metadata;
 };
 
@@ -315,12 +324,32 @@ struct WorkBookImpl {
   bool shared_strings_loaded = false;
   std::vector<DefinedName> names;
   bool names_truncated = false;
+  mutable std::mutex metadata_mutex;
+  FlatMap<uint32_t, std::pair<std::string, std::string>> pivot_sources;
 
+  void load_metadata(size_t index);
   ReadStats read_sheet(size_t index, SaxHandler& handler);
   ReadStats read_sheet(size_t index, const SaxCallbacks& callbacks);
   ReadStats read_with(size_t index, SheetSink& sink);
   ReadStats read_record(size_t index, SheetSink& sink);
 };
+
+void WorkBookImpl::load_metadata(size_t index) {
+  std::lock_guard<std::mutex> lock(metadata_mutex);
+  if (index >= records.size()) return;
+  SheetRecord& record = records[index];
+  if (record.metadata_loaded) return;
+  record.metadata = SheetMetadata{};
+  resolve_sheet_metadata(archive, record.metadata_dir, record.metadata_rels,
+                         options.max_metadata_bytes, &record.metadata);
+  for (auto& pivot : record.metadata.pivot_tables) {
+    const auto found = pivot_sources.find(pivot.cache_id);
+    if (found == pivot_sources.end()) continue;
+    pivot.source_sheet = found->second.first;
+    pivot.source_ref = found->second.second;
+  }
+  record.metadata_loaded = true;
+}
 
 ReadStats WorkBookImpl::read_sheet(size_t index, SaxHandler& handler) {
   SaxHandlerSink sink(handler);
@@ -345,8 +374,16 @@ ReadStats WorkBookImpl::read_record(size_t index, SheetSink& sink) {
     if (auto mapped = archive.mapped_store_entry(record.part_name); mapped) {
       const std::string_view xml(reinterpret_cast<const char*>(mapped->data()),
                                  mapped->size());
-      return parse_sheet(xml, handles[index], style, shared, options.lenient, date_1904, sink,
-                         &record.relationships);
+      const ReadStats stats =
+          parse_sheet(xml, handles[index], style, shared, options.lenient, date_1904, sink,
+                      &record.relationships);
+      // A full parse must provide the same integrity guarantee as the streamed
+      // and read_all paths. Early-stopped scans intentionally skip the check:
+      // they did not consume the whole entry, so the CRC is not meaningful yet.
+      if (!stats.stopped && !archive.verify_crc(record.part_name, *mapped))
+        throw_error(ErrorCode::ZipReadError,
+                    "CRC check failed for entry '" + record.part_name + "'");
+      return stats;
     }
   }
   if (entry.uncompressed_size <= options.in_memory_threshold) {
@@ -517,6 +554,7 @@ bool WorkBook::defined_names_truncated() const noexcept { return impl_->names_tr
 const SheetMetadata& WorkBook::sheet_metadata(size_t sheet) const {
   if (sheet >= impl_->records.size())
     throw_error(ErrorCode::InvalidSheetRef, "sheet index out of range");
+  impl_->load_metadata(sheet);
   return impl_->records[sheet].metadata;
 }
 
@@ -606,14 +644,13 @@ WorkBook WorkBook::open(const std::filesystem::path& path, const OpenOptions& op
         record.relationships.emplace(item.id, std::move(target));
       }
     }
-    resolve_sheet_metadata(impl->archive, part_dir, sheet_relationships,
-                           options.max_metadata_bytes, &record.metadata);
+    record.metadata_dir = part_dir;
+    record.metadata_rels = sheet_relationships;
     impl->records.push_back(std::move(record));
   }
 
   // Pivot caches live at workbook scope; map cacheId to its worksheet source.
   if (!meta.pivot_caches.empty()) {
-    FlatMap<uint32_t, std::pair<std::string, std::string>> sources;
     for (const auto& cache : meta.pivot_caches) {
       auto found = rels.by_id.find(cache.rel_id);
       if (found == rels.by_id.end()) continue;
@@ -623,15 +660,7 @@ WorkBook WorkBook::open(const std::filesystem::path& path, const OpenOptions& op
       if (part.empty() || !impl->archive.has(part)) continue;
       auto source = parse_pivot_cache(impl->archive.read_all(part, options.max_metadata_bytes));
       if (source.first.empty() && source.second.empty()) continue;
-      sources.try_emplace(cache.cache_id, std::move(source));
-    }
-    for (auto& record : impl->records) {
-      for (auto& pivot : record.metadata.pivot_tables) {
-        auto found = sources.find(pivot.cache_id);
-        if (found == sources.end()) continue;
-        pivot.source_sheet = found->second.first;
-        pivot.source_ref = found->second.second;
-      }
+      impl->pivot_sources.try_emplace(cache.cache_id, std::move(source));
     }
   }
 

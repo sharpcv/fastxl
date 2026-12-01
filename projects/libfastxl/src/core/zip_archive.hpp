@@ -22,6 +22,7 @@ struct ZipEntryInfo {
   uint64_t local_header_offset = 0;
   uint16_t method = 0;
   uint16_t flags = 0;
+  uint32_t crc = 0;
 };
 
 // Sequential reader over one archive entry. Owns its own minizip reader so several
@@ -80,6 +81,10 @@ public:
   // Zero-copy bytes of a STORE entry when the file is mapped. nullopt for
   // DEFLATE entries, missing bounds or when no mapping is active.
   std::optional<std::span<const std::byte>> mapped_store_entry(std::string_view name) const;
+
+  // Verifies the CRC of bytes read from an entry. Full reads must call this
+  // because the zero-copy and buffered paths bypass minizip's hash check.
+  bool verify_crc(std::string_view name, std::span<const std::byte> data) const;
 
   const std::filesystem::path& path() const noexcept { return path_; }
 

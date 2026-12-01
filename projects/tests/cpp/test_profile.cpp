@@ -104,6 +104,57 @@ TEST(profile_sheet_no_header_and_limit) {
   SheetProfile truncated = profile_sheet(workbook, 0, limited);
   CHECK_EQ(truncated.rows_scanned, 2u);
   CHECK_EQ(truncated.max_row, 3u);
+  CHECK(!truncated.data_complete);
+  CHECK(!truncated.metadata_complete);
+  CHECK_EQ(truncated.stop_reason, "max_rows");
+}
+
+TEST(profile_sheet_bounded_range_is_complete_for_data) {
+  WorkBook workbook = WorkBook::open(fixture("basic.xlsx"));
+  ProfileOptions options;
+  options.jobs = 1;
+  options.first_row = 2;
+  options.last_row = 3;
+  SheetProfile profile = profile_sheet(workbook, 0, options);
+  CHECK_EQ(profile.max_row, 3u);
+  CHECK(profile.data_complete);
+  CHECK(!profile.metadata_complete);
+  CHECK_EQ(profile.stop_reason, "range");
+}
+
+TEST(profile_max_cells_stops_with_reason) {
+  WorkBook workbook = WorkBook::open(fixture("basic.xlsx"));
+  ProfileOptions options;
+  options.jobs = 1;
+  options.max_cells = 3;
+  SheetProfile profile = profile_sheet(workbook, 0, options);
+  CHECK(!profile.data_complete);
+  CHECK(!profile.metadata_complete);
+  CHECK_EQ(profile.stop_reason, "max_cells");
+}
+
+TEST(profile_column_projection_keeps_a1_index) {
+  WorkBook workbook = WorkBook::open(fixture("basic.xlsx"));
+  ProfileOptions options;
+  options.jobs = 1;
+  options.wanted_columns.assign(7, 0);
+  options.wanted_columns[2] = 1; // column B
+  SheetProfile profile = profile_sheet(workbook, 0, options);
+  REQUIRE(profile.columns.size() == 1u);
+  CHECK_EQ(profile.columns[0].index, 2u);
+  CHECK_EQ(profile.columns[0].header, "name");
+  CHECK(!profile.parallel);
+}
+
+TEST(profile_distinct_cap_never_claims_constant) {
+  WorkBook workbook = WorkBook::open(fixture("basic.xlsx"));
+  ProfileOptions options;
+  options.jobs = 1;
+  options.distinct_cap = 1;
+  SheetProfile profile = profile_sheet(workbook, 0, options);
+  REQUIRE(!profile.columns.empty());
+  CHECK(profile.columns[0].distinct_capped);
+  CHECK(!has_flag(profile.columns[0], "constant"));
 }
 
 TEST(profile_sheet_date_types) {

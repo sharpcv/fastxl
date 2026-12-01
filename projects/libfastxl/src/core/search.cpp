@@ -9,7 +9,6 @@
 
 #include "fastxl/error.hpp"
 #include "fastxl/text.hpp"
-#include "number.hpp"
 
 namespace fastxl {
 
@@ -48,11 +47,6 @@ std::string_view search_type_name(CellType type) noexcept {
   return "unknown";
 }
 
-bool is_numeric_type(CellType type) noexcept {
-  return type == CellType::Number || type == CellType::Int || type == CellType::Date ||
-         type == CellType::DateTime || type == CellType::Time;
-}
-
 class Matcher {
 public:
   explicit Matcher(const SearchOptions& options) : options_(options) {
@@ -67,8 +61,6 @@ public:
       }
       regex_active_ = true;
     }
-    double value = 0;
-    numeric_query_ = !options_.regex && detail::text::parse_double(options_.query, &value);
   }
 
   bool matches(std::string_view text) const {
@@ -77,13 +69,10 @@ public:
     return text.find(options_.query) != std::string_view::npos;
   }
 
-  bool numeric_query() const noexcept { return numeric_query_; }
-
 private:
   const SearchOptions& options_;
   std::regex regex_;
   bool regex_active_ = false;
-  bool numeric_query_ = false;
 };
 
 struct ContextCell {
@@ -163,34 +152,32 @@ public:
       return;
     ++result_->searched_cells;
 
-    // Low-cost keyword channel: numeric/date/time cells are only rendered when
-    // the query itself is numeric and no context is requested. Formula text is
-    // still searched.
-    if (context_ == 0 && !options_.regex && !matcher_.numeric_query() &&
-        is_numeric_type(cell.type) && !formula_cell)
-      return;
-
     const uint32_t row = cell.row != 0 ? cell.row : current_.number;
     const std::string_view raw = to_text(cell, scratch_);
-    const std::string_view text = detail::text::truncate_utf8(raw, options_.max_cell_bytes);
+    const std::string_view display_text =
+        detail::text::truncate_utf8(raw, options_.max_cell_bytes);
     if (context_ > 0) {
       ContextCell context_cell;
       context_cell.row = row;
       context_cell.col = cell.col;
       context_cell.cell.ref = cell_ref(row, cell.col);
-      context_cell.cell.text.assign(text.data(), text.size());
+      context_cell.cell.text.assign(display_text.data(), display_text.size());
       current_.cells.push_back(std::move(context_cell));
     }
 
-    std::string_view matched = text;
+    // Match the full value, not the truncated display text: max_cell_bytes
+    // controls output size, not the search domain. The context=0 shortcut that
+    // skipped numeric/date/time cells changed the hit set, so it is gone.
+    std::string_view matched = raw;
     std::string_view field = "text";
-    bool matched_ok = matcher_.matches(text);
+    bool matched_ok = matcher_.matches(raw);
     if (!matched_ok && formula_cell) {
-      matched = detail::text::truncate_utf8(cell.formula, options_.max_cell_bytes);
+      matched = cell.formula;
       field = "formula";
       matched_ok = matcher_.matches(matched);
     }
     if (!matched_ok) return;
+    matched = detail::text::truncate_utf8(matched, options_.max_cell_bytes);
 
     if (context_ == 0) {
       SearchHit hit;

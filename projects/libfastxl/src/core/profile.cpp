@@ -260,10 +260,14 @@ struct PendingValidation {
 
 struct SheetAcc {
   ProfileOptions options;
+  bool data_complete = true;
+  bool metadata_complete = true;
+  std::string stop_reason;
   bool has_header = false;
   bool collect_skeleton_metadata = true;
   std::vector<ColumnAcc> columns;
   uint64_t rows_scanned = 0;
+  uint64_t cells_seen = 0;
   uint64_t blank_rows = 0;
   uint64_t max_row = 0;
   uint64_t max_col = 0;
@@ -451,6 +455,11 @@ void compute_missing_rows(SheetAcc& acc) {
   acc.blank_rows = span > acc.rows_scanned ? span - acc.rows_scanned : 0;
 }
 
+bool profile_column_wanted(const ProfileOptions& options, uint32_t col) {
+  return options.wanted_columns.empty() ||
+         (col < options.wanted_columns.size() && options.wanted_columns[col] != 0);
+}
+
 void finalize(SheetAcc& acc, SheetProfile* out, const SheetStyle* styles) {
   std::sort(acc.issues.begin(), acc.issues.end());
   acc.issues.erase(std::unique(acc.issues.begin(), acc.issues.end()), acc.issues.end());
@@ -469,6 +478,7 @@ void finalize(SheetAcc& acc, SheetProfile* out, const SheetStyle* styles) {
   for (const auto& column : acc.columns) headers.push_back(column.header);
 
   for (size_t i = 0; i < acc.columns.size(); ++i) {
+    if (!profile_column_wanted(acc.options, static_cast<uint32_t>(i + 1))) continue;
     const ColumnAcc& source = acc.columns[i];
     Column profile;
     profile.index = static_cast<uint32_t>(i + 1);
@@ -556,7 +566,10 @@ void finalize(SheetAcc& acc, SheetProfile* out, const SheetStyle* styles) {
       std::sort(profile.style_flags.begin(), profile.style_flags.end());
     }
     if (profile.nulls * 2 > acc.max_row) profile.flags.emplace_back("mostly_null");
-    if (profile.distinct == 1 && source.non_null > 0) profile.flags.emplace_back("constant");
+    // A capped distinct map cannot prove that a column has one value: the cap
+    // may have hidden every other value.
+    if (!source.distinct_capped && profile.distinct == 1 && source.non_null > 0)
+      profile.flags.emplace_back("constant");
     auto enums = acc.enums.find(static_cast<uint32_t>(i + 1));
     if (enums != acc.enums.end()) profile.enum_values = enums->second;
     if (!profile.distinct_capped && profile.non_null > 0 && profile.non_null == data_rows &&
@@ -566,6 +579,9 @@ void finalize(SheetAcc& acc, SheetProfile* out, const SheetStyle* styles) {
     out->columns.push_back(std::move(profile));
   }
 
+  out->data_complete = acc.data_complete;
+  out->metadata_complete = acc.metadata_complete;
+  out->stop_reason = acc.stop_reason;
   out->rows_scanned = acc.rows_scanned;
   out->max_row = acc.max_row;
   out->max_col = acc.max_col;
@@ -604,13 +620,18 @@ public:
       : acc_(acc), sheet_name_(sheet_name), metadata_{acc} {}
 
   bool on_row_begin(uint32_t row) override {
-    skip_row_ = row < acc_->options.first_row ||
-                (acc_->options.last_row != 0 && row > acc_->options.last_row);
+    if (acc_->options.last_row != 0 && row > acc_->options.last_row) {
+      acc_->stop_reason = "range";
+      return false;
+    }
+    skip_row_ = row < acc_->options.first_row;
     if (skip_row_) return true;
     const bool header = acc_->has_header && row <= acc_->options.header_row;
     if (!header) {
-      if (acc_->options.max_rows != 0 && acc_->rows_scanned >= acc_->options.max_rows)
+      if (acc_->options.max_rows != 0 && acc_->rows_scanned >= acc_->options.max_rows) {
+        acc_->stop_reason = "max_rows";
         return false;
+      }
       ++acc_->rows_scanned;
     }
     acc_->max_row = std::max<uint64_t>(acc_->max_row, row);
@@ -621,9 +642,15 @@ public:
 
   bool on_cell(const CellView& cell) override {
     if (skip_row_) return true;
+    if (acc_->options.max_cells != 0 && acc_->cells_seen >= acc_->options.max_cells) {
+      acc_->stop_reason = "max_cells";
+      return false;
+    }
+    ++acc_->cells_seen;
     if (cell.col < acc_->options.first_col ||
         (acc_->options.last_col != 0 && cell.col > acc_->options.last_col))
       return true;
+    if (!profile_column_wanted(acc_->options, cell.col)) return true;
     const uint32_t col_offset = acc_->options.first_col > 1 ? acc_->options.first_col - 1 : 0;
     const uint32_t col = cell.col - col_offset;
     ++acc_->row_cells;
@@ -816,12 +843,246 @@ private:
 
 namespace {
 
+// Shared row locator used by both the buffered and the streaming parallel
+// profilers. It follows the XML token rules that the serial parser uses:
+// namespace-prefixed element names, single/double-quoted attributes, optional
+// whitespace in end tags, and comments/CDATA/PIs inside the row. Keeping one
+// scanner avoids the old literal "<row"/"</row>" matching that could split
+// valid sheets differently from the serial path.
+struct StreamRowScan {
+  size_t start = 0;
+  size_t tag_end = 0;
+  size_t end = 0;
+  bool self_closing = false;
+  uint32_t number = 0; // 0 when the row has no explicit r=""
+  std::string_view qualified_name;
+};
+
+namespace {
+
+bool xml_space(char c) noexcept {
+  return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+}
+
+bool xml_name_char(char c) noexcept {
+  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+         c == '_' || c == '-' || c == '.' || c == ':';
+}
+
+std::string_view xml_local_name(std::string_view name) noexcept {
+  const size_t colon = name.rfind(':');
+  return colon == std::string_view::npos ? name : name.substr(colon + 1);
+}
+
+// Finds the '>' that closes a tag, ignoring '>' inside quoted attributes.
+bool find_tag_end(std::string_view text, size_t lt, size_t* tag_end) {
+  char quote = 0;
+  for (size_t i = lt + 1; i < text.size(); ++i) {
+    const char c = text[i];
+    if (quote) {
+      if (c == quote) quote = 0;
+    } else if (c == '"' || c == '\'') {
+      quote = c;
+    } else if (c == '>') {
+      *tag_end = i + 1;
+      return true;
+    }
+  }
+  return false;
+}
+
+struct ParsedStartTag {
+  size_t tag_end = 0;
+  bool is_row = false;
+  bool self_closing = false;
+  uint32_t number = 0;
+  std::string_view qualified_name;
+};
+
+// Parses a start tag beginning at '<'. Returns false when the tag is incomplete
+// or malformed; the caller treats that as "need more bytes" and lets the
+// skeleton validator report the final malformed input.
+bool parse_start_tag_at(std::string_view text, size_t lt, ParsedStartTag* out) {
+  size_t tag_end = 0;
+  if (!find_tag_end(text, lt, &tag_end)) return false;
+  const std::string_view content =
+      text.substr(lt + 1, tag_end - lt - 2); // between '<' and '>'
+  size_t begin = 0;
+  while (begin < content.size() && xml_space(content[begin])) ++begin;
+  if (begin >= content.size() || content[begin] == '/' || content[begin] == '!' ||
+      content[begin] == '?')
+    return false;
+  size_t name_end = begin;
+  while (name_end < content.size() && xml_name_char(content[name_end])) ++name_end;
+  if (name_end == begin) return false;
+
+  out->tag_end = tag_end;
+  out->qualified_name = content.substr(begin, name_end - begin);
+  size_t last = content.size();
+  while (last > 0 && xml_space(content[last - 1])) --last;
+  out->self_closing = last > 0 && content[last - 1] == '/';
+  out->is_row = xml_local_name(out->qualified_name) == "row";
+  if (!out->is_row) return true;
+
+  // Parse attributes to find r="..."; quoting and whitespace around '=' follow
+  // the same rules as XmlCursor.
+  size_t index = name_end;
+  while (index < content.size()) {
+    while (index < content.size() && xml_space(content[index])) ++index;
+    if (index >= content.size() || content[index] == '/') break;
+    const size_t attr_begin = index;
+    while (index < content.size() && !xml_space(content[index]) && content[index] != '=' &&
+           content[index] != '/')
+      ++index;
+    if (index == attr_begin) return false;
+    const std::string_view attr_name = content.substr(attr_begin, index - attr_begin);
+    while (index < content.size() && xml_space(content[index])) ++index;
+    if (index >= content.size() || content[index] != '=') return false;
+    ++index;
+    while (index < content.size() && xml_space(content[index])) ++index;
+    if (index >= content.size() || (content[index] != '"' && content[index] != '\''))
+      return false;
+    const char quote = content[index++];
+    const size_t value_begin = index;
+    while (index < content.size() && content[index] != quote) ++index;
+    if (index >= content.size()) return false;
+    const std::string_view value = content.substr(value_begin, index - value_begin);
+    ++index;
+    if (xml_local_name(attr_name) != "r") continue;
+    uint64_t number = 0;
+    bool ok = !value.empty();
+    for (char c : value) {
+      if (c < '0' || c > '9') {
+        ok = false;
+        break;
+      }
+      number = number * 10 + static_cast<uint64_t>(c - '0');
+    }
+    if (ok && number >= 1 && number <= 1048576) out->number = static_cast<uint32_t>(number);
+  }
+  return true;
+}
+
+// Skips a comment, CDATA section, processing instruction or declaration at
+// `found`. Returns false when the construct is not complete yet.
+bool skip_xml_special(std::string_view text, size_t found, size_t* next) {
+  if (text.compare(found, 4, "<!--") == 0) {
+    const size_t end = text.find("-->", found + 4);
+    if (end == std::string_view::npos) return false;
+    *next = end + 3;
+    return true;
+  }
+  if (text.compare(found, 9, "<![CDATA[") == 0) {
+    const size_t end = text.find("]]>", found + 9);
+    if (end == std::string_view::npos) return false;
+    *next = end + 3;
+    return true;
+  }
+  if (text.compare(found, 2, "<?") == 0) {
+    const size_t end = text.find("?>", found + 2);
+    if (end == std::string_view::npos) return false;
+    *next = end + 2;
+    return true;
+  }
+  if (text.compare(found, 2, "<!") == 0) {
+    const size_t end = text.find('>', found + 2);
+    if (end == std::string_view::npos) return false;
+    *next = end + 1;
+    return true;
+  }
+  return false;
+}
+
+// Finds the matching </row> (optionally namespace-prefixed and with whitespace
+// before '>'), skipping comments/CDATA/PIs so their text cannot terminate the
+// row early.
+bool find_row_close(std::string_view text, size_t from, size_t* close_end) {
+  size_t pos = from;
+  while (pos < text.size()) {
+    const size_t found = text.find('<', pos);
+    if (found == std::string_view::npos) return false;
+    size_t next = 0;
+    if (skip_xml_special(text, found, &next)) {
+      pos = next;
+      continue;
+    }
+    if (found + 2 > text.size()) return false;
+    if (text[found + 1] != '/') {
+      size_t tag_end = 0;
+      if (!find_tag_end(text, found, &tag_end)) return false;
+      pos = tag_end;
+      continue;
+    }
+    size_t name_begin = found + 2;
+    while (name_begin < text.size() && xml_space(text[name_begin])) ++name_begin;
+    size_t name_end = name_begin;
+    while (name_end < text.size() && xml_name_char(text[name_end])) ++name_end;
+    if (name_end == name_begin) return false;
+    if (xml_local_name(text.substr(name_begin, name_end - name_begin)) == "row") {
+      size_t tag_end = 0;
+      if (!find_tag_end(text, found, &tag_end)) return false;
+      *close_end = tag_end;
+      return true;
+    }
+    size_t tag_end = 0;
+    if (!find_tag_end(text, found, &tag_end)) return false;
+    pos = tag_end;
+  }
+  return false;
+}
+
+// Finds the first complete row at or after `from`. When more bytes are needed,
+// returns false and stores the offset that must be retained. `scan->number` is
+// 0 when the opening tag omits r="" (the caller supplies the sequential seed).
+bool find_complete_row(std::string_view text, size_t from, StreamRowScan* scan,
+                       size_t* resume) {
+  size_t pos = from;
+  while (pos < text.size()) {
+    const size_t found = text.find('<', pos);
+    if (found == std::string_view::npos) {
+      *resume = text.size();
+      return false;
+    }
+    size_t next = 0;
+    if (skip_xml_special(text, found, &next)) {
+      pos = next;
+      continue;
+    }
+    ParsedStartTag tag;
+    if (!parse_start_tag_at(text, found, &tag)) {
+      *resume = found;
+      return false;
+    }
+    if (!tag.is_row) {
+      pos = tag.tag_end;
+      continue;
+    }
+    size_t row_end = tag.tag_end;
+    if (!tag.self_closing && !find_row_close(text, tag.tag_end, &row_end)) {
+      *resume = found;
+      return false;
+    }
+    scan->start = found;
+    scan->tag_end = tag.tag_end;
+    scan->end = row_end;
+    scan->self_closing = tag.self_closing;
+    scan->number = tag.number;
+    scan->qualified_name = tag.qualified_name;
+    return true;
+  }
+  *resume = pos;
+  return false;
+}
+
+} // namespace
+
 struct RowSpan {
   uint32_t number = 1;
   size_t start = 0;
   size_t end = 0;
   size_t open_end = 0; // one past the '>' of the opening tag
   bool self_closing = false;
+  std::string_view qualified_name;
 };
 
 // Fast row locator used to split the sheet for parallel parsing. Comments,
@@ -831,85 +1092,15 @@ std::vector<RowSpan> scan_rows(std::string_view xml) {
   std::vector<RowSpan> rows;
   uint32_t previous = 1;
   size_t pos = 0;
-  const size_t size = xml.size();
   while (true) {
-    size_t found = xml.find('<', pos);
-    if (found == std::string_view::npos) break;
-    if (size - found >= 4 && xml.compare(found, 4, "<!--") == 0) {
-      size_t end = xml.find("-->", found + 4);
-      pos = end == std::string_view::npos ? size : end + 3;
-      continue;
-    }
-    if (size - found >= 9 && xml.compare(found, 9, "<![CDATA[") == 0) {
-      size_t end = xml.find("]]>", found + 9);
-      pos = end == std::string_view::npos ? size : end + 3;
-      continue;
-    }
-    if (size - found >= 2 && xml.compare(found, 2, "<?") == 0) {
-      size_t end = xml.find("?>", found + 2);
-      pos = end == std::string_view::npos ? size : end + 2;
-      continue;
-    }
-    if (size - found >= 2 && xml.compare(found, 2, "<!") == 0) {
-      size_t end = xml.find('>', found + 2);
-      pos = end == std::string_view::npos ? size : end + 1;
-      continue;
-    }
-    if (size - found < 4 || xml.compare(found, 4, "<row") != 0) {
-      pos = found + 1;
-      continue;
-    }
-    size_t after = found + 4;
-    char next = after < size ? xml[after] : '\0';
-    if (!(next == ' ' || next == '\t' || next == '\r' || next == '\n' || next == '>' ||
-          next == '/')) {
-      pos = found + 1;
-      continue;
-    }
-    // Locate the end of the opening tag, honouring quoted attribute values.
-    size_t tag_end = after;
-    char quote = 0;
-    for (; tag_end < size; ++tag_end) {
-      char c = xml[tag_end];
-      if (quote) {
-        if (c == quote) quote = 0;
-      } else if (c == '"' || c == '\'') {
-        quote = c;
-      } else if (c == '>') {
-        break;
-      }
-    }
-    if (tag_end == size) break;
-    const bool self_closing = tag_end > found && xml[tag_end - 1] == '/';
-    size_t row_end = tag_end + 1;
-    if (!self_closing) {
-      size_t close = xml.find("</row>", row_end);
-      row_end = close == std::string_view::npos ? size : close + 6;
-    }
-
-    uint32_t number = previous;
-    std::string_view tag = xml.substr(after, tag_end - after);
-    size_t r_pos = tag.find("r=\"");
-    if (r_pos != std::string_view::npos) {
-      size_t value_begin = r_pos + 3;
-      size_t value_end = tag.find('"', value_begin);
-      if (value_end != std::string_view::npos) {
-        uint64_t value = 0;
-        bool ok = value_end > value_begin;
-        for (size_t i = value_begin; i < value_end; ++i) {
-          char c = tag[i];
-          if (c < '0' || c > '9') {
-            ok = false;
-            break;
-          }
-          value = value * 10 + static_cast<uint64_t>(c - '0');
-        }
-        if (ok && value >= 1 && value <= 1048576) number = static_cast<uint32_t>(value);
-      }
-    }
-    rows.push_back({number, found, row_end, tag_end + 1, self_closing});
+    StreamRowScan scan;
+    size_t resume = 0;
+    if (!find_complete_row(xml, pos, &scan, &resume)) break;
+    const uint32_t number = scan.number != 0 ? scan.number : previous;
+    rows.push_back({number, scan.start, scan.end, scan.tag_end, scan.self_closing,
+                    scan.qualified_name});
     previous = number + 1;
-    pos = row_end;
+    pos = scan.end;
   }
   return rows;
 }
@@ -925,7 +1116,11 @@ std::string build_skeleton(std::string_view xml, const std::vector<RowSpan>& row
     if (row.start < cursor) continue;
     skeleton.append(xml.substr(cursor, row.start - cursor));
     skeleton.append(xml.substr(row.start, row.open_end - row.start));
-    if (!row.self_closing) skeleton.append("</row>");
+    if (!row.self_closing) {
+      skeleton.append("</");
+      skeleton.append(row.qualified_name);
+      skeleton.append(">");
+    }
     cursor = row.end;
   }
   skeleton.append(xml.substr(cursor));
@@ -1215,143 +1410,6 @@ namespace {
 constexpr size_t kStreamChunkBytes = 256 * 1024;
 constexpr size_t kStreamQueueBytes = 64ull << 20;
 
-struct StreamRowScan {
-  size_t start = 0;
-  size_t tag_end = 0;
-  size_t end = 0;
-  bool self_closing = false;
-  uint32_t number = 0; // 0 when the row has no explicit r=""
-};
-
-bool is_tag_boundary(char c) noexcept {
-  return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '>' || c == '/';
-}
-
-// Finds the first complete <row> element at or after `from`. When more bytes are
-// needed, returns false and sets `resume` to the offset that must be kept in the
-// carry buffer. Comments, CDATA sections, PIs and doctypes are skipped exactly
-// like scan_rows().
-bool find_complete_row(std::string_view text, size_t from, StreamRowScan* scan,
-                       size_t* resume) {
-  constexpr size_t npos = std::string_view::npos;
-  size_t pos = from;
-  while (pos < text.size()) {
-    const size_t found = text.find('<', pos);
-    if (found == npos) {
-      *resume = text.size();
-      return false;
-    }
-    if (found + 4 > text.size()) {
-      *resume = found;
-      return false;
-    }
-    if (text.compare(found, 4, "<!--") == 0) {
-      const size_t end = text.find("-->", found + 4);
-      if (end == npos) {
-        *resume = found;
-        return false;
-      }
-      pos = end + 3;
-      continue;
-    }
-    if (found + 9 <= text.size() && text.compare(found, 9, "<![CDATA[") == 0) {
-      const size_t end = text.find("]]>", found + 9);
-      if (end == npos) {
-        *resume = found;
-        return false;
-      }
-      pos = end + 3;
-      continue;
-    }
-    if (text.compare(found, 2, "<?") == 0) {
-      const size_t end = text.find("?>", found + 2);
-      if (end == npos) {
-        *resume = found;
-        return false;
-      }
-      pos = end + 2;
-      continue;
-    }
-    if (text.compare(found, 2, "<!") == 0) {
-      const size_t end = text.find('>', found + 2);
-      if (end == npos) {
-        *resume = found;
-        return false;
-      }
-      pos = end + 1;
-      continue;
-    }
-    if (text.compare(found, 4, "<row") != 0) {
-      pos = found + 1;
-      continue;
-    }
-    const size_t after = found + 4;
-    if (after >= text.size()) {
-      *resume = found;
-      return false;
-    }
-    if (!is_tag_boundary(text[after])) {
-      pos = found + 1;
-      continue;
-    }
-    size_t tag_end = after;
-    char quote = 0;
-    for (; tag_end < text.size(); ++tag_end) {
-      const char c = text[tag_end];
-      if (quote) {
-        if (c == quote) quote = 0;
-      } else if (c == '"' || c == '\'') {
-        quote = c;
-      } else if (c == '>') {
-        break;
-      }
-    }
-    if (tag_end == text.size()) {
-      *resume = found;
-      return false;
-    }
-    const bool self_closing = tag_end > found && text[tag_end - 1] == '/';
-    size_t row_end = tag_end + 1;
-    if (!self_closing) {
-      const size_t close = text.find("</row>", row_end);
-      if (close == npos) {
-        *resume = found;
-        return false;
-      }
-      row_end = close + 6;
-    }
-
-    scan->start = found;
-    scan->tag_end = tag_end + 1;
-    scan->end = row_end;
-    scan->self_closing = self_closing;
-    scan->number = 0;
-    const std::string_view tag = text.substr(after, tag_end - after);
-    const size_t r_pos = tag.find("r=\"");
-    if (r_pos != npos) {
-      const size_t value_begin = r_pos + 3;
-      const size_t value_end = tag.find('"', value_begin);
-      if (value_end != npos) {
-        uint64_t value = 0;
-        bool ok = value_end > value_begin;
-        for (size_t i = value_begin; i < value_end; ++i) {
-          const char c = tag[i];
-          if (c < '0' || c > '9') {
-            ok = false;
-            break;
-          }
-          value = value * 10 + static_cast<uint64_t>(c - '0');
-        }
-        if (ok && value >= 1 && value <= 1048576)
-          scan->number = static_cast<uint32_t>(value);
-      }
-    }
-    return true;
-  }
-  *resume = pos;
-  return false;
-}
-
 // Bounded row-fragment queue between the decompression producer and the worker
 // parsers.
 class FragmentQueue {
@@ -1461,22 +1519,36 @@ bool try_profile_streamed(const WorkBook& workbook, size_t sheet, const ProfileO
                       kStreamQueueBytes);
   std::vector<std::thread> workers;
   workers.reserve(threads);
-  for (unsigned i = 0; i < threads; ++i) {
-    SheetAcc* accumulator = accumulators[i].get();
-    workers.emplace_back([&, accumulator] {
-      std::string fragment;
-      uint32_t seed = 1;
-      try {
-        while (queue.pop(&fragment, &seed)) {
-          ProfileSink sink(accumulator, info.name());
-          ProfileSheetAdapter adapter(sink);
-          parse_sheet_fragment(fragment, info, styles, shared, open_options.lenient,
-                               detail::WorkbookAccessor::date_1904(workbook), seed, adapter);
+  // Any throw between here and the explicit joins must still reclaim the
+  // joinable workers; otherwise stack unwinding calls std::terminate.
+  struct JoinWorkers {
+    std::vector<std::thread>& workers;
+    ~JoinWorkers() {
+      for (auto& worker : workers)
+        if (worker.joinable()) worker.join();
+    }
+  } join_workers{workers};
+  try {
+    for (unsigned i = 0; i < threads; ++i) {
+      SheetAcc* accumulator = accumulators[i].get();
+      workers.emplace_back([&, accumulator] {
+        std::string fragment;
+        uint32_t seed = 1;
+        try {
+          while (queue.pop(&fragment, &seed)) {
+            ProfileSink sink(accumulator, info.name());
+            ProfileSheetAdapter adapter(sink);
+            parse_sheet_fragment(fragment, info, styles, shared, open_options.lenient,
+                                 detail::WorkbookAccessor::date_1904(workbook), seed, adapter);
+          }
+        } catch (...) {
+          queue.fail(std::current_exception());
         }
-      } catch (...) {
-        queue.fail(std::current_exception());
-      }
-    });
+      });
+    }
+  } catch (...) {
+    queue.close();
+    throw;
   }
 
   std::string skeleton;
@@ -1501,7 +1573,11 @@ bool try_profile_streamed(const WorkBook& workbook, size_t sheet, const ProfileO
         }
         skeleton.append(carry, pos, scan.start - pos);
         skeleton.append(carry, scan.start, scan.tag_end - scan.start);
-        if (!scan.self_closing) skeleton.append("</row>");
+        if (!scan.self_closing) {
+          skeleton.append("</");
+          skeleton.append(scan.qualified_name);
+          skeleton.append(">");
+        }
         const uint32_t number = scan.number != 0 ? scan.number : next_row;
         next_row = number + 1;
         const std::string_view fragment =
@@ -1535,9 +1611,18 @@ bool try_profile_streamed(const WorkBook& workbook, size_t sheet, const ProfileO
     StreamRowScan scan;
     size_t resume = 0;
     if (!find_complete_row(carry, 0, &scan, &resume)) {
-      if (carry.compare(resume, 4, "<row") == 0)
+      bool incomplete_row = false;
+      const size_t lt = carry.find('<', resume);
+      if (lt != std::string::npos) {
+        ParsedStartTag tag;
+        incomplete_row = parse_start_tag_at(carry, lt, &tag) && tag.is_row;
+      }
+      if (incomplete_row) {
+        // The RAII joiner below needs a closed queue to wake the workers.
+        queue.close();
         throw_error(ErrorCode::MalformedXml,
                     "incomplete row at the end of " + std::string(info.part_name()));
+      }
       skeleton.append(carry);
       carry.clear();
     } else {
@@ -1694,12 +1779,17 @@ SheetProfile profile_sheet(const WorkBook& workbook, size_t sheet,
   const WorkSheet& info = detail::WorkbookAccessor::sheet(workbook, sheet);
   const bool buffered = info.uncompressed_bytes() <=
                         detail::WorkbookAccessor::options(workbook).in_memory_threshold;
-  if (jobs > 1 && effective.max_rows == 0 && buffered &&
-      try_parallel_profile(workbook, sheet, effective, jobs, &profile)) {
+  // The parallel paths split whole rows; they do not yet apply first/last row,
+  // column projection or region bounds. Keep those requests serial.
+  const bool full_bounds = effective.first_row <= 1 && effective.last_row == 0 &&
+                           effective.first_col <= 1 && effective.last_col == 0 &&
+                           effective.wanted_columns.empty();
+  if (jobs > 1 && effective.max_rows == 0 && effective.max_cells == 0 && full_bounds &&
+      buffered && try_parallel_profile(workbook, sheet, effective, jobs, &profile)) {
     return profile;
   }
-  if (jobs > 1 && effective.max_rows == 0 && !buffered &&
-      try_profile_streamed(workbook, sheet, effective, jobs, &profile)) {
+  if (jobs > 1 && effective.max_rows == 0 && effective.max_cells == 0 && full_bounds &&
+      !buffered && try_profile_streamed(workbook, sheet, effective, jobs, &profile)) {
     return profile;
   }
 
@@ -1707,7 +1797,14 @@ SheetProfile profile_sheet(const WorkBook& workbook, size_t sheet,
   acc.options = effective;
   acc.has_header = effective.header_row > 0;
   ProfileSink sink(&acc, info.name());
-  workbook.read_sheet(sheet, sink);
+  const ReadStats stats = workbook.read_sheet(sheet, sink);
+  if (stats.stopped) {
+    acc.metadata_complete = false;
+    if (acc.stop_reason.empty()) acc.stop_reason = "stopped";
+    // The requested range is complete even though the sheet tail was skipped;
+    // max_rows and a generic early stop leave the data set incomplete.
+    if (acc.stop_reason != "range") acc.data_complete = false;
+  }
   compute_missing_rows(acc);
   finalize(acc, &profile, &detail::WorkbookAccessor::styles(workbook));
   resolve_pending_validations(workbook, sheet, acc.pending_validations,
@@ -1920,6 +2017,7 @@ public:
   void run(Reader& reader) {
     auto columns = reader.columns();
     for (size_t i = 0; i < columns.size(); ++i) {
+      if (!profile_column_wanted(acc_.options, static_cast<uint32_t>(i + 1))) continue;
       acc_.column(static_cast<uint32_t>(i + 1)).header.assign(columns[i].data(), columns[i].size());
     }
     acc_.max_col = columns.size();
@@ -1927,12 +2025,23 @@ public:
 
     RowView row;
     while (reader.next(row)) {
+      if (acc_.options.last_row != 0 && row.number > acc_.options.last_row) {
+        acc_.stop_reason = "range";
+        break;
+      }
+      if (row.number < acc_.options.first_row) continue;
       ++acc_.rows_scanned;
       acc_.max_row = std::max<uint64_t>(acc_.max_row, row.number);
       acc_.row_cells = 0;
       acc_.row_max_col = 0;
       for (size_t i = 0; i < row.cells.size(); ++i) {
         const CellView& cell = row.cells[i];
+        if (acc_.options.max_cells != 0 && acc_.cells_seen >= acc_.options.max_cells) {
+          acc_.stop_reason = "max_cells";
+          break;
+        }
+        ++acc_.cells_seen;
+        if (!profile_column_wanted(acc_.options, static_cast<uint32_t>(i + 1))) continue;
         ++acc_.row_cells;
         acc_.row_max_col = std::max<uint32_t>(acc_.row_max_col, static_cast<uint32_t>(i + 1));
         if (cell.type == CellType::Null) continue;
@@ -1959,11 +2068,23 @@ public:
       } else if (acc_.row_cells != acc_.row_max_col) {
         ++acc_.ragged_rows;
       }
-      if (acc_.options.max_rows != 0 && acc_.rows_scanned >= acc_.options.max_rows) break;
+      if (acc_.stop_reason == "max_cells") {
+        acc_.data_complete = false;
+        break;
+      }
+      if (acc_.options.max_rows != 0 && acc_.rows_scanned >= acc_.options.max_rows) {
+        acc_.data_complete = false;
+        acc_.stop_reason = "max_rows";
+        break;
+      }
     }
     acc_.blank_rows = reader.blank_rows();
     acc_.options.header_row = header_row;
     acc_.has_header = header_row > 0;
+    if (acc_.options.max_rows != 0 && acc_.rows_scanned >= acc_.options.max_rows) {
+      acc_.data_complete = false;
+      acc_.stop_reason = "max_rows";
+    }
   }
 
 private:

@@ -40,6 +40,8 @@ build/bin/fastxl info book.xlsx
 build/bin/fastxl schema book.xlsx --header-row auto --format table
 build/bin/fastxl probe book.xlsx --sheet Data --jobs 4 --max-rows 200000 --format jsonl
 build/bin/fastxl preview book.xlsx --rows 20
+build/bin/fastxl preview book.xlsx --rows 20 --metadata basic   # stop early; metadata_complete=false
+build/bin/fastxl probe book.xlsx --range A1:F200 --columns 1-6   # bound the scan
 build/bin/fastxl search book.xlsx --query invoice --context 2 --format jsonl
 build/bin/fastxl convert data.csv --out book.xlsx --header-row 1
 ```

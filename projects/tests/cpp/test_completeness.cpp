@@ -730,6 +730,80 @@ TEST(completeness_profile_data_validation_enums) {
   }
 }
 
+TEST(completeness_search_matches_before_output_truncation) {
+  WorkBook workbook = WorkBook::open(fixture("search.xlsx"));
+  SearchOptions options;
+  options.query = "invoice";
+  options.context = 0;
+  options.max_cell_bytes = 4;
+  SearchResult result = search_workbook(workbook, options);
+  bool found_long_hit = false;
+  for (const SearchHit& hit : result.hits) {
+    if (hit.ref != "D3") continue;
+    found_long_hit = true;
+    CHECK(hit.text.size() <= 4u);
+  }
+  CHECK(found_long_hit);
+
+  SearchOptions numeric;
+  numeric.query = "120.5";
+  numeric.context = 0;
+  SearchResult number_hit = search_workbook(workbook, numeric);
+  REQUIRE(number_hit.hits.size() == 1u);
+  CHECK_EQ(number_hit.hits[0].ref, "C2");
+}
+
+TEST(completeness_streamed_incomplete_row_reports_error) {
+  auto path = scratch_dir() / "completeness-incomplete-row.xlsx";
+  std::filesystem::remove(path);
+  std::string sheet =
+      "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">"
+      "<sheetData><row r=\"1\"><c r=\"A1\"><v>1</v></c></row>"
+      "<row r=\"2\"><c r=\"A2\"><v>2</v></c>";
+  fxltest::make_xlsx(path, sheet);
+
+  OpenOptions open;
+  open.in_memory_threshold = 1; // force the streamed parallel path
+  WorkBook workbook = WorkBook::open(path, open);
+  ProfileOptions options;
+  options.header_row = 0;
+  options.jobs = 4;
+  CHECK_THROWS_CODE(profile_sheet(workbook, 0, options), ErrorCode::MalformedXml);
+
+  // The process must still be usable after the malformed stream unwinds.
+  WorkBook basic = WorkBook::open(fixture("basic.xlsx"));
+  CHECK_EQ(profile_sheet(basic, 0, ProfileOptions{}).rows_scanned, 4u);
+}
+
+TEST(completeness_parallel_accepts_namespace_prefixed_rows) {
+  auto path = scratch_dir() / "completeness-prefixed.xlsx";
+  std::filesystem::remove(path);
+  std::string sheet =
+      "<x:worksheet xmlns:x=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">"
+      "<x:sheetData>"
+      "<x:row r='1'><x:c r='A1'><x:v>1</x:v></x:c></x:row >"
+      "<x:row r='2'><x:c r='A2'><x:v>2</x:v></x:c></x:row >"
+      "<x:row r='3'><x:c r='A3'><x:v>3</x:v></x:c></x:row >"
+      "<x:row r='4'><x:c r='A4'><x:v>4</x:v></x:c></x:row >"
+      "</x:sheetData></x:worksheet>";
+  fxltest::make_xlsx(path, sheet);
+  WorkBook workbook = WorkBook::open(path);
+
+  ProfileOptions serial;
+  serial.header_row = 0;
+  serial.jobs = 1;
+  SheetProfile expected = profile_sheet(workbook, 0, serial);
+  CHECK_EQ(expected.rows_scanned, 4u);
+
+  ProfileOptions parallel;
+  parallel.header_row = 0;
+  parallel.jobs = 4;
+  SheetProfile actual = profile_sheet(workbook, 0, parallel);
+  CHECK(actual.parallel);
+  CHECK_EQ(actual.rows_scanned, 4u);
+  CHECK_EQ(actual.max_row, 4u);
+}
+
 TEST(completeness_profile_sheet_metadata) {
   auto path = scratch_dir() / "completeness-metadata.xlsx";
   std::filesystem::remove(path);

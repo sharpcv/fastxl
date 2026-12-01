@@ -129,6 +129,26 @@ std::string opt_string(const Json& options, const char* key, std::string fallbac
   return value.get<std::string>();
 }
 
+std::string opt_sheet(const Json& options) {
+  if (!options.contains("sheet")) return {};
+  const Json& value = options.at("sheet");
+  if (value.is_string()) return value.get<std::string>();
+  if (value.is_number_unsigned()) {
+    const uint64_t index = value.get<uint64_t>();
+    if (index == 0)
+      throw Exception(ErrorCode::InvalidValue, "option 'sheet' must be a 1-based index");
+    return std::to_string(index);
+  }
+  if (value.is_number_integer()) {
+    const int64_t index = value.get<int64_t>();
+    if (index < 1)
+      throw Exception(ErrorCode::InvalidValue, "option 'sheet' must be a 1-based index");
+    return std::to_string(index);
+  }
+  throw Exception(ErrorCode::InvalidValue,
+                  "option 'sheet' must be a name or a 1-based index");
+}
+
 uint64_t opt_uint(const Json& options, const char* key, uint64_t fallback = 0) {
   if (!options.contains(key)) return fallback;
   const Json& value = options.at(key);
@@ -191,12 +211,15 @@ void apply_header(Args& args, const Json& options) {
 // Probe/preview/search shared read options.
 void apply_report_options(Args& args, const Json& options) {
   args.from = opt_string(options, "format");
-  args.sheet = opt_string(options, "sheet");
+  args.sheet = opt_sheet(options);
   apply_header(args, options);
+  args.range = opt_string(options, "range");
+  args.columns = opt_string(options, "columns");
   args.infer = opt_bool(options, "infer", true);
   args.fill_gaps = opt_bool(options, "fill_gaps", false);
   args.delimiter = opt_delimiter(options);
   args.max_rows = static_cast<size_t>(opt_uint(options, "max_rows", 0));
+  args.max_cells = static_cast<size_t>(opt_uint(options, "max_cells", 0));
   args.sample = static_cast<size_t>(opt_uint(options, "sample", 5));
   args.top = static_cast<size_t>(opt_uint(options, "top", 5));
   args.distinct_cap = static_cast<size_t>(opt_uint(options, "distinct_cap", 10000));
@@ -207,6 +230,15 @@ void apply_report_options(Args& args, const Json& options) {
 
 size_t max_bytes_of(const Json& options) {
   return static_cast<size_t>(opt_uint(options, "max_bytes", 0));
+}
+
+bool opt_full_metadata(const Json& options) {
+  if (!options.contains("metadata")) return true;
+  const std::string mode = opt_string(options, "metadata");
+  if (mode == "full") return true;
+  if (mode == "basic") return false;
+  throw Exception(ErrorCode::InvalidValue,
+                  "option 'metadata' must be \"full\" or \"basic\"");
 }
 
 void key_field(std::string& key, std::string_view value) {
@@ -414,6 +446,7 @@ fastxl_status_t fastxl_preview_json(fastxl_session_t* session, const char* file_
     args.range = opt_string(options, "range");
     args.columns = opt_string(options, "columns");
     args.max_cell_bytes = static_cast<size_t>(opt_uint(options, "max_cell_bytes", 256));
+    args.preview_full_metadata = opt_full_metadata(options);
     const size_t max_bytes = max_bytes_of(options);
     LruCache* cache = session != nullptr ? &session->previews : nullptr;
     Json root = cached_report(
@@ -486,7 +519,7 @@ fastxl_status_t fastxl_search_json(fastxl_session_t* session, const char* file_u
     args.positional = {file};
     args.format = OutputFormat::Jsonl;
     args.from = opt_string(options, "format");
-    args.sheet = opt_string(options, "sheet");
+    args.sheet = opt_sheet(options);
     args.query = query_utf8 != nullptr ? query_utf8 : "";
     if (args.query.empty())
       throw Exception(ErrorCode::InvalidValue, "query_utf8 must not be empty");

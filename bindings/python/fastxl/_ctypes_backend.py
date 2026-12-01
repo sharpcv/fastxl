@@ -336,6 +336,11 @@ class Session:
     def preview(self, file: str, **options: Any) -> dict[str, Any]:
         return _call_report(_lib.fastxl_preview_json, self._live(), file, options)
 
+    # The unified package and MCP call the native spelling. The C ABI preview
+    # builder supports xlsx and tables, so this alias is safe on both backends.
+    def preview_sheet(self, file: str, **options: Any) -> dict[str, Any]:
+        return self.preview(file, **options)
+
     def schema(self, file: str, **options: Any) -> dict[str, Any]:
         return _call_report(_lib.fastxl_schema_json, self._live(), file, options)
 

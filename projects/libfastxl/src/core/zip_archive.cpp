@@ -9,6 +9,8 @@
 #include <limits>
 #include <mutex>
 
+#include <zlib.h>
+
 #include "fastxl/error.hpp"
 #include "utf8.hpp"
 
@@ -61,6 +63,7 @@ void fill_info(const mz_zip_file* source, ZipEntryInfo* target) {
   target->local_header_offset = static_cast<uint64_t>(source->disk_offset);
   target->method = source->compression_method;
   target->flags = source->flag;
+  target->crc = source->crc;
 }
 
 [[noreturn]] void throw_zip_error(const char* what, const std::string& name, int32_t code) {
@@ -288,9 +291,16 @@ std::string ZipArchive::read_all(std::string_view name, size_t max_bytes) const 
     out.resize(static_cast<size_t>(length));
     if (length > 0) {
       int32_t read = mz_zip_reader_entry_save_buffer(reader.get(), out.data(), length);
+      if (read == MZ_CRC_ERROR)
+        throw_error(ErrorCode::ZipReadError,
+                    "CRC check failed for entry '" + info.name + "'");
       if (read != MZ_OK) throw_zip_error("cannot decompress", info.name, read);
     }
   }
+  const auto bytes = std::span<const std::byte>(
+      reinterpret_cast<const std::byte*>(out.data()), out.size());
+  if (!verify_crc(info.name, bytes))
+    throw_error(ErrorCode::ZipReadError, "CRC check failed for entry '" + info.name + "'");
   return out;
 }
 
@@ -340,6 +350,22 @@ std::optional<std::span<const std::byte>> ZipArchive::mapped_store_entry(
   if (offset > data.size()) return std::nullopt;
   if (info.uncompressed_size > data.size() - offset) return std::nullopt;
   return data.subspan(static_cast<size_t>(offset), static_cast<size_t>(info.uncompressed_size));
+}
+
+bool ZipArchive::verify_crc(std::string_view name,
+                            std::span<const std::byte> data) const {
+  const ZipEntryInfo info = locate(name);
+  uLong crc = ::crc32(0L, Z_NULL, 0);
+  const auto* bytes = reinterpret_cast<const Bytef*>(data.data());
+  size_t remaining = data.size();
+  while (remaining != 0) {
+    const uInt chunk = static_cast<uInt>(
+        std::min<size_t>(remaining, static_cast<size_t>(std::numeric_limits<uInt>::max())));
+    crc = ::crc32(crc, bytes, chunk);
+    bytes += chunk;
+    remaining -= chunk;
+  }
+  return static_cast<uint32_t>(crc) == info.crc;
 }
 
 } // namespace fastxl::detail::zip

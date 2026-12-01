@@ -113,7 +113,8 @@ public:
         first_col_(first_col), last_col_(last_col) {}
 
   bool on_row_begin(uint32_t row) override {
-    skip_row_ = row < first_row_ || (last_row_ != 0 && row > last_row_);
+    if (last_row_ != 0 && row > last_row_) return false;
+    skip_row_ = row < first_row_;
     if (skip_row_) return true;
     if (rows_.size() >= max_rows_) return false;
     rows_.push_back({});

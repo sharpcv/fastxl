@@ -4,7 +4,7 @@
 #include <cmath>
 #include <filesystem>
 #include <string>
-#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include <fmt/format.h>
@@ -16,6 +16,7 @@
 #include "reports.hpp"
 #include "fastxl/detail/json_budget.hpp"
 #include "metadata_json.hpp"
+#include "preview_json.hpp"
 #include "table.hpp"
 
 namespace fastxl_cli {
@@ -128,18 +129,24 @@ Json section_json(const std::string& name, uint32_t index, std::string_view stat
   section["error_cells"] = profile.error_cells;
   section["has_formulas"] = profile.has_formulas;
   section["parallel"] = profile.parallel;
+  section["data_complete"] = profile.data_complete;
+  section["metadata_complete"] = profile.metadata_complete;
+  if (!profile.stop_reason.empty()) section["stop_reason"] = profile.stop_reason;
   if (!profile.used_range.empty()) section["used_range"] = profile.used_range;
   if (!profile.auto_filter.empty()) section["auto_filter"] = profile.auto_filter;
   if (profile.pane_top_row > 0) section["pane_top_row"] = profile.pane_top_row;
   section["hidden_columns"] = profile.hidden_columns;
   Json columns = Json::array();
-  std::unordered_map<std::string, size_t> seen;
+  std::unordered_set<std::string> used;
   for (const Column& column : profile.columns) {
     const std::string original = column_name(column);
     std::string name = original;
-    size_t& count = seen[original];
-    ++count;
-    if (count > 1) name = original + "_" + std::to_string(count);
+    if (!used.insert(name).second) {
+      size_t suffix = 2;
+      do {
+        name = original + "_" + std::to_string(suffix++);
+      } while (!used.insert(name).second);
+    }
     columns.push_back(column_json(column, name, original));
   }
   section["columns"] = std::move(columns);
@@ -216,10 +223,18 @@ Json schema_report(const Args& args) {
   ProfileOptions options;
   options.header_row = args.header_row;
   options.max_rows = args.max_rows;
+  options.max_cells = args.max_cells;
   options.distinct_cap = args.distinct_cap;
   options.samples = args.sample;
   options.top_values = args.top;
   options.jobs = args.jobs;
+  const SheetRange bounds = profile_range(args.range);
+  options.first_row = bounds.first_row;
+  options.last_row = bounds.last_row;
+  options.first_col = bounds.first_col;
+  options.last_col = bounds.last_col;
+  if (!args.columns.empty())
+    options.wanted_columns = preview_wanted_columns(bounds, args.columns);
 
   Json sheets = Json::array();
   std::vector<DefinedName> defined_names;

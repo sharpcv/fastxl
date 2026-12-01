@@ -105,10 +105,13 @@ it.columns              # metadata stays readable after close
 instead of reusing the cached workbook.
 
 `preview_sheet(file, sheet=None, header_row=1, rows=20, range="", columns="",
-max_cell_bytes=256, max_bytes=0)` returns the CLI `preview` contract for one xlsx
-sheet (used range, resolved header row, merged cells, comments, tables, pivots,
-charts, A1 refs) instead of the typed-row shape; `Session.preview_sheet` serves
-it from the cached workbook.
+max_cell_bytes=256, max_bytes=0, metadata="full")` returns the CLI `preview`
+contract for one xlsx sheet (used range, resolved header row, merged cells,
+comments, tables, pivots, charts, A1 refs) instead of the typed-row shape;
+`Session.preview_sheet` serves it from the cached workbook. `metadata="basic"`
+stops after the requested rows and reports `metadata_complete=false`.
+`schema` and `probe` accept `range`, `columns`, `max_cells`, and report
+`data_complete`/`metadata_complete` like the CLI.
 
 Every read function accepts `max_bytes=0`; a positive value folds the payload and
 adds a `budget` object (`max_bytes`, `bytes`, `applied`, `within_budget`,

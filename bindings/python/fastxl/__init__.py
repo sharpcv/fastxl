@@ -33,11 +33,12 @@ __license__: str = "MIT"
 _INFO = ("format", "max_bytes")
 _REPORT = (
     "sheet", "header_row", "format", "infer", "delimiter", "fill_gaps",
-    "max_rows", "sample", "top", "distinct_cap", "jobs", "regions", "max_bytes",
+    "max_rows", "max_cells", "sample", "top", "distinct_cap", "jobs", "regions",
+    "range", "columns", "max_bytes",
 )
 _PREVIEW = (
     "sheet", "header_row", "format", "rows", "range", "columns",
-    "max_cell_bytes", "max_bytes",
+    "max_cell_bytes", "max_bytes", "metadata",
 )
 _SEARCH = (
     "regex", "ignore_case", "context", "max_hits", "max_cell_bytes",

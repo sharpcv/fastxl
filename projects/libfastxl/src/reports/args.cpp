@@ -126,6 +126,8 @@ Args parse_args(const std::vector<std::string>& argv) {
       }
     } else if (name == "--max-rows") {
       args.max_rows = static_cast<size_t>(parse_uint(name, take_value()));
+    } else if (name == "--max-cells") {
+      args.max_cells = static_cast<size_t>(parse_uint(name, take_value()));
     } else if (name == "--sample") {
       args.sample = static_cast<size_t>(parse_uint(name, take_value()));
     } else if (name == "--top") {
@@ -152,6 +154,15 @@ Args parse_args(const std::vector<std::string>& argv) {
       uint64_t parsed = parse_uint(name, take_value());
       if (parsed == 0 || parsed > (1u << 20)) throw UsageError("--max-cell-bytes must be 1..1048576");
       args.max_cell_bytes = static_cast<size_t>(parsed);
+    } else if (name == "--metadata") {
+      const std::string mode = take_value();
+      if (mode == "full") {
+        args.preview_full_metadata = true;
+      } else if (mode == "basic") {
+        args.preview_full_metadata = false;
+      } else {
+        throw UsageError("--metadata must be full or basic: " + mode);
+      }
     } else if (name == "--query") {
       args.query = take_value();
     } else if (name == "--regex") {

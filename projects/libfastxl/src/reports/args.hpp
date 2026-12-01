@@ -25,6 +25,7 @@ struct Args {
   OutputFormat format = OutputFormat::Text;
   unsigned jobs = 0;
   size_t max_rows = 0;
+  size_t max_cells = 0;
   size_t sample = 5;
   size_t top = 5;
   size_t distinct_cap = 10000;
@@ -36,6 +37,9 @@ struct Args {
   std::string range;
   size_t preview_rows = 20;
   size_t max_cell_bytes = 256;
+  // false = stop after the requested rows (fast preview); metadata after
+  // sheetData is then reported as incomplete instead of empty-and-complete.
+  bool preview_full_metadata = true;
   std::string query;
   bool regex = false;
   bool case_sensitive = false;

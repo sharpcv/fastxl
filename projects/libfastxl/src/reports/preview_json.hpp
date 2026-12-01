@@ -30,6 +30,9 @@ struct SheetRange {
 // UsageError on malformed input; bindings translate that to InvalidValue.
 SheetRange preview_range(const std::string& range, uint32_t rows);
 
+// Profile bounds: empty means the whole sheet; otherwise the same A1 syntax.
+SheetRange profile_range(const std::string& range);
+
 // 1-based column mask for `range`, narrowed by an optional "1,3-5" projection.
 std::vector<uint8_t> preview_wanted_columns(const SheetRange& range, const std::string& columns);
 
@@ -38,7 +41,7 @@ nlohmann::ordered_json build_xlsx_preview(const fastxl::WorkBook& workbook, size
                                           const std::string& input, const SheetRange& range,
                                           const std::vector<uint8_t>& wanted,
                                           size_t max_cell_bytes, bool header_auto,
-                                          uint32_t header_row);
+                                          uint32_t header_row, bool full_metadata = true);
 
 // CSV/JSONL variant over an already-open reader; `sheet_name` names the payload.
 nlohmann::ordered_json build_table_preview(const std::string& input, fastxl::Format format,
